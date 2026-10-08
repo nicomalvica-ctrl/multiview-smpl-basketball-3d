@@ -1,0 +1,13 @@
+# Ambiente virtuale
+venv/
+env/
+
+# Cache di Python
+__pycache__/
+*.pyc
+
+# Dati pesanti e file di output (non vanno su Git)
+data/
+output/
+*.mp4
+*.npz
