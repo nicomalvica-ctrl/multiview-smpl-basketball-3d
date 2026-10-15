@@ -1,19 +1,18 @@
 import json
 import cv2
 import os
-import numpy as np
 
-class DataLoader:
-    def __init__(self, annotations_path, video_dir):
+class DataLoaderStaticImages:
+    def __init__(self, annotations_path, images_dir):
         """
-        Inizializza il DataLoader.
+        Inizializza il DataLoader che legge direttamente le immagini .jpg dalla cartella.
         
         Args:
             annotations_path (str): Percorso al file _annotations.coco.json
-            video_dir (str): Percorso alla cartella contenente i video (es. hpe_1)
+            images_dir (str): Percorso alla cartella contenente le immagini .jpg 
         """
         self.annotations_path = annotations_path
-        self.video_dir = video_dir
+        self.images_dir = images_dir
         self.coco_data = None
         self.image_to_annotations = {}
         
@@ -32,7 +31,7 @@ class DataLoader:
             image_id = ann['image_id']
             if image_id not in self.image_to_annotations:
                 self.image_to_annotations[image_id] = []
-            self.image_to_annotations[image_id].append(ann)
+            self.image_to_annotations[image_id].append(ann) 
             
         print(f"Caricate {len(self.coco_data['annotations'])} annotazioni "
               f"distribuite su {len(self.image_to_annotations)} frame unici.")
@@ -40,40 +39,36 @@ class DataLoader:
     def get_frame_data(self, image_id):
         """
         Recupera le info per un frame specifico, filtrando i keypoints per confidenza.
-        
-        Args:
-            image_id (int): L'ID dell'immagine nel JSON COCO.
-        Returns:
-            dict: Dati filtrati (bbox, keypoints) o None se non ci sono annotazioni.
         """
         if image_id not in self.image_to_annotations:
             return None
             
-        # Prendiamo la prima annotazione (nel dataset single-player ce n'è solo una)
-        ann = self.image_to_annotations[image_id][0]
-        
-        # category_id = 1 di solito corrisponde a "person" nel formato COCO
-        if ann.get('category_id') != 1: 
+        # FIX 1: Cerchiamo in modo dinamico l'annotazione che ha i keypoints (category_id == 1)
+        # invece di hardcodare l'indice [0] che causa la perdita dei frame.
+        valid_ann = None
+        for ann in self.image_to_annotations[image_id]:
+            if ann.get('category_id') == 1:
+                valid_ann = ann
+                break # Trovata l'annotazione corretta per questa persona
+                
+        if not valid_ann:
              return None
              
-        bbox = ann.get('bbox') # Formato: [x_min, y_min, width, height]
-        raw_keypoints = ann.get('keypoints') # Formato: [x1, y1, v1, x2, y2, v2, ...]
+        bbox = valid_ann.get('bbox') 
+        raw_keypoints = valid_ann.get('keypoints') 
         
-        # 2. Gestione Confidence: Estraiamo solo coordinate e filtriamo in base a 'v'
         filtered_keypoints = []
         if raw_keypoints:
-             # COCO format raggruppa i keypoints a 3 a 3: x, y, visibility
              for i in range(0, len(raw_keypoints), 3):
                  x = raw_keypoints[i]
                  y = raw_keypoints[i+1]
                  v = raw_keypoints[i+2]
                  
-                 # v=0 (non etichettato), v=1 (etichettato ma non visibile), v=2 (etichettato e visibile)
-                 # Usiamo una soglia 'v > 0' (o v == 2 per essere più stringenti)
-                 if v > 0: 
+                 # FIX 2: Usiamo v == 2. In questo modo scartiamo i keypoints occlusi (v=1)
+                 # come richiesto dai tuoi commenti, mantenendo la baseline pulita.
+                 if v == 2: 
                      filtered_keypoints.append((x, y, v))
                  else:
-                     # Se è occluso/invisibile, salviamo None (o NaN) per ignorarlo nei calcoli successivi
                      filtered_keypoints.append((None, None, 0))
                      
         return {
@@ -81,115 +76,67 @@ class DataLoader:
             'keypoints': filtered_keypoints
         }
 
-    def align_and_extract(self, camera_id):
+    def align_and_extract_static(self, camera_id):
         """
-        3. Allineamento Frame (Cruciale).
-        Sincronizza il video a 25fps con le annotazioni a 5fps.
-        
-        Args:
-            camera_id (int): ID della telecamera (es. 1 per hpe_1)
+        3. Allineamento Dati (Versione Immagini Statiche).
         """
-        # Trova il video associato a questa telecamera (es. data/visual/hpe_1/out1.mp4)
-        video_path = os.path.join(self.video_dir, f"hpe_{camera_id}", f"out{camera_id}.mp4")
-        if not os.path.exists(video_path):
-            print(f"Errore: Video non trovato in {video_path}")
-            return
+        extracted_pairs = []
 
-        cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
-             print(f"Errore: Impossibile aprire il video {video_path}")
-             return
-
-        original_fps = cap.get(cv2.CAP_PROP_FPS)
-        print(f"Video {video_path} aperto. FPS originali: {original_fps}")
+        # FIX 3: Usiamo .startswith() al posto di "in" per controllare rigorosamente l'inizio del file
+        # ed evitare bug derivanti da collisioni con l'hash generato da Roboflow.
+        camera_images = [img for img in self.coco_data['images'] if img['file_name'].startswith(f"out{camera_id}_")]
         
-        # Sappiamo che le annotazioni sono a 5 fps, il video a 25 fps.
-        # Dobbiamo estrarre 1 frame ogni 5.
-        frame_skip = 5 
-        current_video_frame = 0
-        extracted_pairs = [] # Lista di tuple: (Frame_Immagine, Annotazioni)
-
-        # Cerchiamo le immagini associate a questa telecamera nel JSON
-        # Assumiamo che i nomi file nel JSON contengano l'ID della camera (es. 'out1_frame_0001.jpg')
-        camera_images = [img for img in self.coco_data['images'] if f"out{camera_id}" in img['file_name']]
-        
-        print(f"Trovate {len(camera_images)} annotazioni associate alla telecamera {camera_id}.")
+        print(f"Trovati {len(camera_images)} frame (images) per la telecamera {camera_id}.")
 
         for img_info in camera_images:
             image_id = img_info['id']
-            frame_data = self.get_frame_data(image_id)
+            file_name = img_info['file_name'] # Es. 'out4_frame_0004_png.rf.a1bc...jpg'
             
+            frame_data = self.get_frame_data(image_id)
             if not frame_data:
                 continue
 
-            # Spostiamo il puntatore del video al frame corretto (0, 5, 10...)
-            # cv2.CAP_PROP_POS_FRAMES imposta il prossimo frame da leggere
-            cap.set(cv2.CAP_PROP_POS_FRAMES, current_video_frame)
-            ret, frame = cap.read()
+            # Costruiamo il percorso esatto al file immagine fisico
+            image_path = os.path.join(self.images_dir, file_name)
             
-            if ret:
-                # Abbiamo accoppiato con successo il frame video 4K e le sue annotazioni!
+            if not os.path.exists(image_path):
+                print(f"Attenzione: Immagine fisica non trovata sul server: {file_name}")
+                continue
+                
+            # Leggiamo l'immagine dal disco fisso con OpenCV
+            frame = cv2.imread(image_path)
+            
+            if frame is not None:
                 extracted_pairs.append({
+                    'file_name': file_name, # Memorizziamo il nome file per eventuale debug
                     'image': frame,
                     'bbox': frame_data['bbox'],
                     'keypoints': frame_data['keypoints']
                 })
-                # print(f"Estratto frame video {current_video_frame} e accoppiato all'immagine_id {image_id}")
             else:
-                print(f"Attenzione: Fine del video raggiunta inaspettatamente al frame {current_video_frame}")
-                break
+                print(f"Errore: Impossibile leggere il file immagine: {image_path}")
                 
-            # Avanziamo di 5 frame per il prossimo ciclo
-            current_video_frame += frame_skip
-            
-        cap.release()
-        print(f"Estrazione completata per telecamera {camera_id}. Create {len(extracted_pairs)} coppie [Immagine <-> Annotazione].")
+        print(f"Estrazione completata per telecamera {camera_id}. Create {len(extracted_pairs)} coppie [Immagine Statica <-> Annotazione].")
         return extracted_pairs
 
-"""
-# --- BLOCCO DI TEST ---
-# Esegui questo script direttamente per testarlo
 if __name__ == "__main__":
-    # Aggiorna questi percorsi in base alla struttura del tuo server
-    JSON_PATH = "../data/visual/annotations/_annotations.coco.json" # O dove hai messo il JSON
-    VIDEO_DIR = "../data/visual/" 
+    # Aggiorna i percorsi puntando alla nuova cartella che hai creato sul server
+    JSON_PATH = "../data/visual/static_images/_annotations.coco.json"
+    IMAGES_DIR = "../data/visual/static_images/"
     
-    # 1. Inizializziamo il loader
-    loader = DataLoader(JSON_PATH, VIDEO_DIR)
-    
-    # 2 & 3. Testiamo l'estrazione per la telecamera 1
-    # Questo caricherà in RAM le coppie [Immagine 4K, Keypoints]
-    print("\nInizio allineamento e test estrazione...")
-    data_cam1 = loader.align_and_extract(camera_id=1)
-    
-    if data_cam1 and len(data_cam1) > 0:
-        # Stampiamo le info del primo frame estratto per verifica
-        first_frame = data_cam1[0]
-        print("\n--- RISULTATO PRIMO FRAME ESTRATTO ---")
-        print(f"Dimensioni Immagine 4K in RAM: {first_frame['image'].shape}")
-        print(f"Bounding Box: {first_frame['bbox']}")
-        print(f"Numero Keypoints trovati: {len(first_frame['keypoints'])}")
-        print("Primi 3 Keypoints (x, y, visibility):")
-        for i, kp in enumerate(first_frame['keypoints'][:3]):
-            print(f"  Kp {i+1}: {kp}")
-"""
-
-
-if __name__ == "__main__":
-    # Aggiorna questi percorsi in base alla struttura del tuo server
-    JSON_PATH = "../data/visual/annotations/_annotations.coco.json"
-    VIDEO_DIR = "../data/visual/"
-    
-    loader = DataLoader(JSON_PATH, VIDEO_DIR)
+    loader = DataLoaderStaticImages(JSON_PATH, IMAGES_DIR)
     
     # Lista esplicita delle telecamere utilizzate nel progetto
     cameras = [1, 2, 3, 4, 5, 7]
     
     for cam_id in cameras:
-        print(f"\n--- Test estrazione Telecamera {cam_id} ---")
-        data_cam = loader.align_and_extract(camera_id=cam_id)
+        print(f"\n--- Test caricamento Telecamera {cam_id} (Dati Statici) ---")
+        
+        # Chiamata al nuovo metodo statico
+        data_cam = loader.align_and_extract_static(camera_id=cam_id)
         
         if data_cam and len(data_cam) > 0:
-            print(f"Telecamera {cam_id}: OK ({len(data_cam)} coppie caricate)")
+            print(f"Telecamera {cam_id}: OK ({len(data_cam)} coppie caricate dal disco)")
+            print(f"Esempio primo file: {data_cam[0]['file_name']}")
         else:
             print(f"Telecamera {cam_id}: Nessun dato o errore trovato.")
