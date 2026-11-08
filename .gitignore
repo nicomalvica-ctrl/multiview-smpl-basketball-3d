@@ -10,4 +10,4 @@ __pycache__/
 data/
 output/
 *.mp4
-*.npz
+*.npzmodels/

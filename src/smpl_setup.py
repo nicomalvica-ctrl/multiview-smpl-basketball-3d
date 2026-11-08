@@ -31,7 +31,7 @@ class SMPLWrapper:
     per la stima della posa umana.
     """
     
-    def __init__(self, model_folder='../models', gender='neutral', model_type='smpl'):
+    def __init__(self, model_folder='../models', gender='male', model_type='smpl'):
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         print(f"--- Inizializzazione Modello {model_type.upper()} su {self.device} ---")
         
@@ -57,11 +57,16 @@ class SMPLWrapper:
         self.regressor_path = os.path.join(model_folder, 'J_regressor_coco.npy')
         if os.path.exists(self.regressor_path):
             regressor_np = np.load(self.regressor_path)
+            
+            # LETTURA DINAMICA: Otteniamo il numero di giunti direttamente dal file
+            self.num_joints = regressor_np.shape[0] 
+            
             self.coco_regressor = torch.tensor(regressor_np, dtype=torch.float32).to(self.device)
-            print("[OK] Matrice di regressione COCO (17 giunti) caricata.")
+            print(f"[OK] Matrice di regressione COCO caricata con successo ({self.num_joints} giunti rilevati).")
         else:
             print(f"[ATTENZIONE] Matrice di regressione non trovata in {self.regressor_path}.")
             self.coco_regressor = None
+            self.num_joints = 0
 
     def forward(self, shape_beta=None, pose_theta=None, global_orient=None, transl=None):
         if shape_beta is None: shape_beta = torch.zeros(1, 10).to(self.device)
@@ -79,6 +84,7 @@ class SMPLWrapper:
         vertices = output.vertices 
         
         if self.coco_regressor is not None:
+            # Moltiplicazione matriciale: Regressore (J, V) x Vertici (Batch, V, 3) = Giunti (Batch, J, 3)
             coco_joints = torch.matmul(self.coco_regressor, vertices)
         else:
             coco_joints = None
@@ -97,7 +103,8 @@ if __name__ == "__main__":
         print("\nTEST FORWARD PASS:")
         print(f"- Tensore Vertici: {out['vertices'].shape}")
         if out['coco_joints'] is not None:
-            print(f"- Tensore Giunti COCO: {out['coco_joints'].shape}")
+            print(f"- Tensore Giunti COCO estratti dalla mesh: {out['coco_joints'].shape}")
+            print("\n[SUCCESSO] Il wrapper SMPL è operativo e pronto per lo Step 5.")
             
     except Exception as e:
-        print("\n[INFO] Test fallito a causa dell'eccezione sopra riportata.")
+        print(f"\n[INFO] Test fallito: {e}")
