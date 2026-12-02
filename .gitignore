@@ -1,13 +1,13 @@
-# Ambiente virtuale
-venv/
-env/
-
-# Cache di Python
 __pycache__/
 *.pyc
-
-# Dati pesanti e file di output (non vanno su Git)
+*.pyo
+.DS_Store
+venv*/
 data/
+models/
 output/
 *.mp4
-*.npzmodels/
+*.obj
+*.pkl
+*.npz
+*.mat
