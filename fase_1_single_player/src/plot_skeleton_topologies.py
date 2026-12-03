@@ -77,7 +77,7 @@ CAT_COLORS = {
     "fused":      "#0D9488",  # Teal: giunti comuni fusi (SMPL + COCO)
     "smpl_only":  "#EA580C",  # Arancione: solo da SMPL (assenti in COCO-17)
     "torso_geom": "#2563EB",  # Blu: bacino 3D e curvatura vertebrale (Hips, Spine, Pelvis/Spine1-2)
-    "coco_face":  "#7C3AED",  # Viola: 4 punti facciali COCO (occhi/orecchie -> 40% Head)
+    "coco_face":  "#7C3AED",  # Viola: 2 orecchie COCO (L/R_Ear -> 45% Head)
     "unused":     "#94A3B8",  # Grigio: giunti extra non usati direttamente nel mapping
 }
 
@@ -90,8 +90,10 @@ SMPL_24_CATS = {
     18: "fused", 19: "fused", 20: "smpl_only", 21: "smpl_only", 22: "smpl_only", 23: "smpl_only",
 }
 
+# Gli occhi COCO (1, 2) sono esclusi da Head per evitare leva sagittale sul collo:
+# solo le 2 orecchie (3: L_Ear, 4: R_Ear) contribuiscono al 45% di 11:Head.
 COCO_17_CATS = {
-    0: "unused", 1: "coco_face", 2: "coco_face", 3: "coco_face", 4: "coco_face",
+    0: "unused", 1: "unused", 2: "unused", 3: "coco_face", 4: "coco_face",
     5: "fused", 6: "fused", 7: "fused", 8: "fused",
     9: "unused", 10: "unused", 11: "fused", 12: "fused",
     13: "fused", 14: "fused", 15: "fused", 16: "fused",
@@ -109,7 +111,7 @@ SANBAPOLIS_18_CATS = {
     8: "smpl_only",   # LFoot (100% SMPL)
     9: "torso_geom",  # Spine (quota spine_alpha + curvatura vertebrale ortogonale SMPL)
     10: "smpl_only",  # Neck (55% SMPL + 45% punto medio spalle)
-    11: "fused",      # Head (60% SMPL + 40% media occhi/orecchie COCO)
+    11: "fused",      # Head (55% SMPL + 45% media orecchie COCO)
     12: "fused",      # RShoulder (78% COCO + 22% SMPL + shoulder_width_scale)
     13: "fused",      # RElbow (70% COCO + 30% SMPL)
     14: "smpl_only",  # RHand (45% Polso + 55% Mano SMPL)
@@ -448,7 +450,7 @@ def build_category_legend_handles():
                markerfacecolor=CAT_COLORS["smpl_only"], markeredgecolor="#0F172A", markersize=8.5),
         Line2D([0], [0], marker="o", color="w", label="Bacino 3D & Curvatura Vertebrale (Hips, Spine, Pelvis/Spine1-2)",
                markerfacecolor=CAT_COLORS["torso_geom"], markeredgecolor="#0F172A", markersize=8.5),
-        Line2D([0], [0], marker="D", color="w", label="4 punti faccia COCO (occhi/orecchie -> 40% Head)",
+        Line2D([0], [0], marker="D", color="w", label="2 orecchie COCO (L/R_Ear -> 45% Head)",
                markerfacecolor=CAT_COLORS["coco_face"], markeredgecolor="#0F172A", markersize=7.8),
         Line2D([0], [0], marker="o", color="w", label="Giunti extra non usati nel mapping",
                markerfacecolor=CAT_COLORS["unused"], markeredgecolor="#475569", markersize=7.5),
@@ -562,9 +564,7 @@ def generate_all_plots(data, scene_name, save_dir, use_world_axes=False, dpi=300
 
     saved_files = []
 
-    # ------------------------------------------------------------------
     # A) 4 PNG SINGOLE
-    # ------------------------------------------------------------------
     for filename, pts_2d, bones, names, cats, title, subtitle in specs:
         fig, ax = plt.subplots(figsize=(8.8, 10.2), facecolor="#FFFFFF")
         draw_single_topology_on_ax(
@@ -587,9 +587,7 @@ def generate_all_plots(data, scene_name, save_dir, use_world_axes=False, dpi=300
         plt.close(fig)
         saved_files.append(out_path)
 
-    # ------------------------------------------------------------------
     # B) PNG COMPOSITA: 4 PANNELLI AFFIANCATI
-    # ------------------------------------------------------------------
     fig, axes = plt.subplots(1, 4, figsize=(22.0, 8.9), facecolor="#FFFFFF")
     for ax, (_, pts_2d, bones, names, cats, title, subtitle) in zip(axes, specs):
         draw_single_topology_on_ax(
@@ -620,9 +618,7 @@ def generate_all_plots(data, scene_name, save_dir, use_world_axes=False, dpi=300
     plt.close(fig)
     saved_files.append(comp_path)
 
-    # ------------------------------------------------------------------
     # C) PNG SOVRAPPOSIZIONE COMPLETA (Fronte + Laterale + Zoom Busto)
-    # ------------------------------------------------------------------
     fig, axes = plt.subplots(1, 3, figsize=(19.8, 8.9), facecolor="#FFFFFF")
 
     xlim_ov_f, ylim_ov_f = compute_view_limits(
@@ -667,8 +663,7 @@ def generate_all_plots(data, scene_name, save_dir, use_world_axes=False, dpi=300
             )
 
         if show_zoom_labels:
-            focus_joints = [0, 1, 5, 9, 10, 11, 12, 15]
-            for j in focus_joints:
+            for j in [0, 1, 5, 9, 10, 11, 12, 15]:
                 p_v, p_r = v18_2d[j], r18_2d[j]
                 if not np.isnan(p_v).any() and not np.isnan(p_r).any():
                     ax.plot([p_v[0], p_r[0]], [p_v[1], p_r[1]], color="#DC2626", lw=1.25, ls="-", alpha=0.88, zorder=11)

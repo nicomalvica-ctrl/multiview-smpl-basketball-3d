@@ -36,6 +36,7 @@ def parse_args():
 
 
 def compute_procrustes(pred, gt):
+    """Allineamento di similarità (traslazione, rotazione ortogonale e scala) di `pred` su `gt`."""
     mu_p = pred.mean(axis=0, keepdims=True)
     mu_g = gt.mean(axis=0, keepdims=True)
     X, Y = pred - mu_p, gt - mu_g
@@ -50,6 +51,14 @@ def compute_procrustes(pred, gt):
 
 
 def evaluate_sequence_metrics(smpl_seq, ref_seq):
+    """
+    Calcola le metriche 3D per campione tra `smpl_seq` e `ref_seq` (N_samples, 18, 3):
+    - W-MPJPE : errore medio euclideo in coordinate World (include posizione globale);
+      nel report globale di scena la deviazione standard aggrega tutti i campioni (giocatore x frame);
+    - RA-MPJPE: errore medio dopo centratura sul baricentro dei giunti validi del campione;
+    - PA-MPJPE: errore medio dopo allineamento Procrustes (rotazione, traslazione e scala);
+    - MSE 3D  : errore quadratico medio per coordinata (m^2 e mm^2).
+    """
     num_joints = smpl_seq.shape[1] if len(smpl_seq) > 0 else 18
     w_mpjpe, ra_mpjpe, pa_mpjpe, mse_m2 = [], [], [], []
     per_joint_errs = [[] for _ in range(num_joints)]

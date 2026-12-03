@@ -10,6 +10,7 @@ from data_loader import DataLoaderStaticImages
 from optimizer import SMPLOptimizer, smooth_smpl_sequence
 from smpl_setup import SMPLWrapper
 from triangulation import MultiViewTriangulator
+from visualization import export_court_reference_obj
 
 # ==============================================================================
 # CONFIGURAZIONE INTERNA (FASE 1 - SINGLE-PLAYER)
@@ -28,7 +29,12 @@ DEFAULT_CAMERAS = ['out2', 'out5', 'out8', 'out13']
 GENDER = 'male'
 NUM_ITERATIONS = 180
 LEARNING_RATE = 0.018
-MIN_FRAMES_FOR_SO3_SMOOTH = 5
+MIN_FRAMES_FOR_SO3_SMOOTH = 5  # Attivo sulle clip lunghe (48 frame @ 12 FPS)
+
+# Configurazione esplicita SMPLOptimizer per Fase 1 (coincide con i default di optimizer.py)
+OPTIMIZER_PHASE1_CONFIG = {
+    'temporal_loss_mode': 'huber',
+}
 
 
 def parse_args():
@@ -89,13 +95,15 @@ def main():
     triangulator = MultiViewTriangulator(GEOMETRY_PATH, enable_anti_outlier=False)
 
     smpl_wrapper = SMPLWrapper(model_folder=MODEL_FOLDER, model_type='smpl', gender=GENDER)
-    optimizer = SMPLOptimizer(smpl_wrapper)
+    optimizer = SMPLOptimizer(smpl_wrapper, **OPTIMIZER_PHASE1_CONFIG)
     faces_str = preformat_faces_obj(smpl_wrapper.smpl.faces)
 
+    # Mantiene allineati gli indici tra matrici P e osservazioni 2D anche se una camera mancasse
     P_matrices_numpy = triangulator.P_matrices
+    active_cameras = [cam_id for cam_id in CAMERAS if cam_id in P_matrices_numpy]
     camera_matrices = [
         torch.tensor(P_matrices_numpy[cam_id], dtype=torch.float32, device=smpl_wrapper.device)
-        for cam_id in CAMERAS if cam_id in P_matrices_numpy
+        for cam_id in active_cameras
     ]
 
     for TARGET_SCENE in SCENES:
@@ -115,14 +123,14 @@ def main():
             print(f"[ATTENZIONE] Salto la scena {TARGET_SCENE}: {e}")
             continue
 
-        frames_data = loader.load_multiview_frames(CAMERAS, include_occluded=True)
+        frames_data = loader.load_multiview_frames(active_cameras, include_occluded=True)
         sorted_frame_keys = sorted(frames_data.keys())
         print(f"[OK] Sincronizzazione completata: {len(sorted_frame_keys)} frame temporali.")
 
         if len(sorted_frame_keys) == 0:
             continue
 
-        # 1. Pre-triangolazione Robusta LOO+IRLS e Filtraggio Zero-Phase dell'intera sequenza
+        # Step 1: Pre-triangolazione LOO+IRLS e filtraggio temporale Zero-Phase (12 FPS)
         all_undistorted_2d = []
         raw_skeletons_3d = []
         for frame_num in sorted_frame_keys:
@@ -134,11 +142,11 @@ def main():
             raw_skeletons_3d, max_interp_gap=4, apply_lowpass=True
         )
 
-        # 2. Calibrazione Globale di Corporatura (betas) e Topologia
+        # Step 2: Calibrazione globale di forma (betas) e 6 parametri topologici
         optimizer.calibrate_shape_from_sequence(filtered_skeletons_3d)
         topology_state = optimizer.get_topology_state()
 
-        # 3. Fitting sequenziale con Warm-Start predittivo
+        # Step 3: Fitting SMPL sequenziale 3D+2D con warm-start predittivo
         scene_parameters = {}
         for idx, frame_num in enumerate(sorted_frame_keys):
             undistorted_kpts = all_undistorted_2d[idx]
@@ -146,7 +154,7 @@ def main():
             target_3d_joints = torch.tensor(skeleton_3d_np, dtype=torch.float32, device=smpl_wrapper.device).unsqueeze(0)
 
             target_2d_keypoints_list = []
-            for cam_id in CAMERAS:
+            for cam_id in active_cameras:
                 if cam_id in undistorted_kpts:
                     kpts_2d_v = undistorted_kpts[cam_id][:, :3]
                     target_2d_keypoints_list.append(
@@ -172,15 +180,19 @@ def main():
             print(f"  -> Frame {frame_num} ({idx+1}/{len(sorted_frame_keys)}): "
                   f"Fitting completato ({len(undistorted_kpts)} camere attive).")
 
-        # 4. Post-processing Zero-Phase su SO(3) e generazione finale delle mesh .obj
+        # Step 4: Post-processing adattivo Zero-Phase su SO(3) (elimina tremolio statico, preserva scatti/salti)
         scene_parameters = smooth_smpl_sequence(
             scene_parameters, sorted_frame_keys, min_frames=MIN_FRAMES_FOR_SO3_SMOOTH
         )
 
+        # Step 5: Export mesh 3D (.OBJ), campo di riferimento, garanzia pavimento Z >= 0 e salvataggio .pkl
         print("\n================================================================================")
         print(" ESPORTAZIONE MESH 3D SCENA SINGLE-PLAYER (.OBJ)")
         print("================================================================================")
 
+        ground_z = optimizer.ground_plane_z
+        clamped_frames = 0
+        first_root_pos = None
         with torch.no_grad():
             for frame_num in sorted_frame_keys:
                 p = scene_parameters[frame_num]
@@ -191,8 +203,29 @@ def main():
                     transl=torch.tensor(p['transl'], device=smpl_wrapper.device)
                 )
                 vertices_np = out['vertices'].squeeze(0).cpu().numpy()
+                dz = 0.0
+                if ground_z is not None:
+                    min_v_z = float(vertices_np[:, 2].min())
+                    if min_v_z < ground_z:
+                        dz = ground_z - min_v_z
+                        p['transl'] = p['transl'].copy()
+                        p['transl'][:, 2] = p['transl'][:, 2] + dz
+                        vertices_np[:, 2] = vertices_np[:, 2] + dz
+                        clamped_frames += 1
+
+                if first_root_pos is None:
+                    smpl_18_0 = optimizer.extract_smpl_18_joints(out)[0].cpu().numpy()
+                    first_root_pos = smpl_18_0[0].copy()
+                    first_root_pos[2] += dz
+
                 world_frame_path = os.path.join(world_obj_dir, f'world_frame_{frame_num}.obj')
                 save_obj_fast(vertices_np, faces_str, world_frame_path)
+
+            if first_root_pos is not None:
+                court_obj_path = os.path.join(world_obj_dir, 'court_and_cameras_world.obj')
+                export_court_reference_obj(court_obj_path, multiview_system, first_root_pos)
+            if ground_z is not None and clamped_frames > 0:
+                print(f"  [FLOOR] Ripristinato Z >= {ground_z:.3f}m post-smoothing su {clamped_frames}/{len(sorted_frame_keys)} frame.")
             print(f"  [OBJ WORLD] Esportati {len(sorted_frame_keys)} frame in: {world_obj_dir}")
 
         pkl_payload = {

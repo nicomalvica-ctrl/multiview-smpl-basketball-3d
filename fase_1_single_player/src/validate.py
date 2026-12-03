@@ -10,7 +10,7 @@ from camera_model import MultiViewGeometry
 from data_loader import CANONICAL_18_JOINTS, DataLoaderStaticImages
 from optimizer import SMPLOptimizer
 from smpl_setup import SMPLWrapper
-from visualization import export_court_reference_obj, generate_validation_videos
+from visualization import generate_validation_videos
 
 # ==============================================================================
 # CONFIGURAZIONE INTERNA (FASE 1 - SINGLE-PLAYER)
@@ -69,6 +69,7 @@ def parse_args():
 
 
 def compute_procrustes(pred, gt):
+    """Allineamento di similarità (traslazione, rotazione ortogonale e scala) di `pred` su `gt`."""
     mu_p = pred.mean(axis=0, keepdims=True)
     mu_g = gt.mean(axis=0, keepdims=True)
     X, Y = pred - mu_p, gt - mu_g
@@ -83,6 +84,13 @@ def compute_procrustes(pred, gt):
 
 
 def evaluate_sequence_metrics(smpl_seq, ref_seq):
+    """
+    Calcola le metriche 3D frame-per-frame tra `smpl_seq` e `ref_seq` (N_frames, 18, 3):
+    - W-MPJPE : errore medio euclideo in coordinate World (include posizione globale);
+    - RA-MPJPE: errore medio dopo centratura sul baricentro dei giunti validi del frame;
+    - PA-MPJPE: errore medio dopo allineamento Procrustes (rotazione, traslazione e scala);
+    - MSE 3D  : errore quadratico medio per coordinata (m^2 e mm^2).
+    """
     num_joints = smpl_seq.shape[1] if len(smpl_seq) > 0 else 18
     w_mpjpe, ra_mpjpe, pa_mpjpe, mse_m2 = [], [], [], []
     per_joint_errs = [[] for _ in range(num_joints)]
@@ -122,6 +130,13 @@ def evaluate_sequence_metrics(smpl_seq, ref_seq):
 
 
 def extract_and_align_qualisys_gt(mat_path, smpl_18_seq, approx_start_sec=4.0, approx_end_sec=8.0):
+    """
+    Estrae e allinea i 18 segmenti Qualisys QTM (.mat) alla sequenza SMPL in 3 fasi:
+    1. Sincronizzazione temporale tramite finestra scorrevole attorno a [approx_start_sec, approx_end_sec].
+    2. Rototraslazione rigida globale (Kabsch SVD) tra sistema Qualisys e sistema World SMPL.
+    3. Compensazione dell'offset costante medio per giunto (debiasing statico delle diverse
+       definizioni anatomiche di rig tra Qualisys e i 18 giunti virtuali SMPL, isolando l'errore dinamico).
+    """
     if not mat_path or not os.path.exists(mat_path):
         return None
 
@@ -255,7 +270,6 @@ def build_validation_report(
 
 def validate_scene(scene_name, visual_dir, calib_dir, output_dir, model_folder, cameras, mat_path):
     scene_out_dir = os.path.join(output_dir, scene_name)
-    world_obj_dir = os.path.join(scene_out_dir, 'world_scene_obj')
     pkl_path = os.path.join(scene_out_dir, 'smpl_params.pkl')
 
     if not os.path.exists(pkl_path):
@@ -275,7 +289,7 @@ def validate_scene(scene_name, visual_dir, calib_dir, output_dir, model_folder, 
     sorted_frames = pkl_data['sorted_frames']
     gender = pkl_data['gender']
 
-    multiview_system = MultiViewGeometry(base_path=calib_dir, camera_folders=cameras)
+    multiview_system = MultiViewGeometry(base_path=calib_dir, camera_folders=cameras, prefer_ba=True)
     loader = DataLoaderStaticImages(scene_name=scene_name, visual_dir=visual_dir)
     smpl_wrapper = SMPLWrapper(model_folder=model_folder, model_type='smpl', gender=gender)
     optimizer = SMPLOptimizer(smpl_wrapper)
@@ -354,9 +368,6 @@ def validate_scene(scene_name, visual_dir, calib_dir, output_dir, model_folder, 
     print("\n" + report_text)
     with open(os.path.join(scene_out_dir, 'metrics_report.txt'), 'w') as f:
         f.write(report_text + "\n")
-
-    court_obj_path = os.path.join(world_obj_dir, 'court_and_cameras_world.obj')
-    export_court_reference_obj(court_obj_path, multiview_system, root_traj[0])
 
     generate_validation_videos(
         scene_name=scene_name,

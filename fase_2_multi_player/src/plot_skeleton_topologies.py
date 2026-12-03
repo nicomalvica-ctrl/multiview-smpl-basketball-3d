@@ -87,8 +87,10 @@ SMPL_24_CATS = {
     18: "fused", 19: "fused", 20: "smpl_only", 21: "smpl_only", 22: "smpl_only", 23: "smpl_only",
 }
 
+# Gli occhi COCO (1, 2) sono esclusi da Head per evitare leva sagittale sul collo:
+# solo le 2 orecchie (3: L_Ear, 4: R_Ear) contribuiscono al 45% di 11:Head.
 COCO_17_CATS = {
-    0: "unused", 1: "coco_face", 2: "coco_face", 3: "coco_face", 4: "coco_face",
+    0: "unused", 1: "unused", 2: "unused", 3: "coco_face", 4: "coco_face",
     5: "fused", 6: "fused", 7: "fused", 8: "fused",
     9: "unused", 10: "unused", 11: "fused", 12: "fused",
     13: "fused", 14: "fused", 15: "fused", 16: "fused",
@@ -206,6 +208,15 @@ def load_phase2_frame_data(scene_name, player_req, frame_req, paths):
         )
 
     player_params = pkl_data["scene_parameters"][player_req]
+    if not player_params or player_req not in pkl_data.get("topology_per_player", {}):
+        valid_players = [
+            p for p in sorted_players
+            if pkl_data["scene_parameters"].get(p) and p in pkl_data.get("topology_per_player", {})
+        ]
+        raise KeyError(
+            f"Giocatore '{player_req}' non ha frame 3D ricostruiti in smpl_params.pkl. "
+            f"Giocatori validi: {', '.join(valid_players)}."
+        )
     topology_state = pkl_data["topology_per_player"][player_req]
     saved_filtered_3d = pkl_data["filtered_3d_per_player"][player_req]
     gender = pkl_data["gender"]
@@ -395,7 +406,7 @@ def build_category_legend_handles():
                markerfacecolor=CAT_COLORS["smpl_only"], markeredgecolor="#0F172A", markersize=8.5),
         Line2D([0], [0], marker="o", color="w", label="Bacino 3D & Curvatura Vertebrale (Hips, Spine, Pelvis/Spine1-2)",
                markerfacecolor=CAT_COLORS["torso_geom"], markeredgecolor="#0F172A", markersize=8.5),
-        Line2D([0], [0], marker="D", color="w", label="4 punti faccia COCO (occhi/orecchie -> 40% Head)",
+        Line2D([0], [0], marker="D", color="w", label="2 orecchie COCO (L/R_Ear -> 45% Head)",
                markerfacecolor=CAT_COLORS["coco_face"], markeredgecolor="#0F172A", markersize=7.8),
         Line2D([0], [0], marker="o", color="w", label="Giunti extra non usati nel mapping",
                markerfacecolor=CAT_COLORS["unused"], markeredgecolor="#475569", markersize=7.5),

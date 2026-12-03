@@ -6,6 +6,7 @@ import torch
 
 from bundle_adjustment import run_bundle_adjustment
 from camera_model import MultiViewGeometry
+from collision_resolver import resolve_scene_collisions
 from data_loader import DataLoaderMultiPlayer
 from optimizer import SMPLOptimizer, smooth_smpl_sequence
 from smpl_setup import SMPLWrapper
@@ -25,14 +26,18 @@ NUM_ITERATIONS = 180
 LEARNING_RATE = 0.018
 MIN_FRAMES_FOR_SO3_SMOOTH = 8  # Evita smearing su clip brevi ad alto spostamento (es. 5 frame a 5 FPS)
 
-# Override parametri SMPLOptimizer tarati sulle 5-6 camere 4K multi-player
+# Override SMPLOptimizer tarati sulle 5-6 camere 4K multi-player (@ 5 FPS).
+# temporal_loss_mode='l2' preserva l'esatta regolarizzazione leggera validata sulle clip a 5 FPS.
 OPTIMIZER_PHASE2_CONFIG = {
     'loss_weights': {
         'reproj_2d': 0.012,
         'reproj_2d_gm_sigma': 18.0,
+        'temp_vel_pose': 0.06,
+        'temp_vel_transl': 0.01,
     },
     'hip_width_max': 2.85,
     'beta0_min': -3.0,
+    'temporal_loss_mode': 'l2',
 }
 
 
@@ -46,6 +51,11 @@ def parse_args():
     parser.add_argument("--output-dir", default="../output", help="Percorso cartella di output.")
     parser.add_argument("--model-folder", default="../models", help="Percorso cartella modelli SMPL.")
     parser.add_argument("--cameras", nargs="+", default=DEFAULT_CAMERAS, help="Lista telecamere da utilizzare.")
+    parser.add_argument(
+        "--no-collision-fix",
+        action="store_true",
+        help="Disattiva il raffinamento anti-compenetrazione inter-persona (attivo di default)."
+    )
     return parser.parse_args()
 
 
@@ -128,10 +138,12 @@ def main():
     faces = smpl_wrapper.smpl.faces
     faces_str = preformat_faces_obj(faces)
 
+    # Mantiene allineati gli indici tra matrici P e osservazioni 2D anche se una camera mancasse
     P_matrices_numpy = triangulator.P_matrices
+    active_cameras = [cam_id for cam_id in CAMERAS if cam_id in P_matrices_numpy]
     camera_matrices = [
         torch.tensor(P_matrices_numpy[cam_id], dtype=torch.float32, device=smpl_wrapper.device)
-        for cam_id in CAMERAS if cam_id in P_matrices_numpy
+        for cam_id in active_cameras
     ]
 
     for TARGET_SCENE in SCENES:
@@ -151,7 +163,7 @@ def main():
             print(f"[ATTENZIONE] Salto la scena {TARGET_SCENE}: {e}")
             continue
 
-        scene_data = loader.extract_multiplayer_scene_data(camera_folders=CAMERAS, include_occluded=True)
+        scene_data = loader.extract_multiplayer_scene_data(camera_folders=active_cameras, include_occluded=True)
 
         frames_data = scene_data['frames_data']
         sorted_frames = scene_data['sorted_frames']
@@ -172,6 +184,7 @@ def main():
 
             optimizer.reset_temporal_state()
 
+            # Step 1: Pre-triangolazione LOO+IRLS+Anti-Outlier e interpolazione brevi gap (5 FPS)
             raw_seq_3d = []
             for f_key in sorted_frames:
                 player_views = frames_data.get(f_key, {}).get(player_name, {})
@@ -193,9 +206,11 @@ def main():
             if not valid_3d_frames:
                 continue
 
+            # Step 2: Calibrazione globale di forma (betas) e 6 parametri topologici dell'atleta
             optimizer.calibrate_shape_from_sequence(valid_3d_frames, player_name=player_name)
             topology_per_player[player_name] = optimizer.get_topology_state()
 
+            # Step 3: Fitting SMPL sequenziale 3D+2D con warm-start predittivo
             for i, f_key in enumerate(sorted_frames):
                 skel_3d_np = filtered_seq_3d[i]
                 undist_views = undistorted_2d_per_player[player_name][f_key]
@@ -205,7 +220,7 @@ def main():
 
                 target_3d_joints = torch.tensor(skel_3d_np, dtype=torch.float32, device=smpl_wrapper.device).unsqueeze(0)
                 target_2d_list = []
-                for cam_id in CAMERAS:
+                for cam_id in active_cameras:
                     if cam_id in undist_views:
                         kpts_2d_v = undist_views[cam_id][:, :3]
                         target_2d_list.append(
@@ -230,11 +245,26 @@ def main():
                 }
                 print(f"  -> {player_name} | Frame {f_key}: Fitting completato ({len(undist_views)} camere attive).")
 
-            # Post-processing Zero-Phase su SO(3) (attivo automaticamente per sequenze >= 8 frame)
+            # Step 4a: Post-processing adattivo Zero-Phase su SO(3) (attivo automaticamente per sequenze >= 8 frame)
             scene_parameters[player_name] = smooth_smpl_sequence(
                 scene_parameters[player_name], sorted_frames, min_frames=MIN_FRAMES_FOR_SO3_SMOOTH
             )
 
+        # Step 4b: Raffinamento anti-compenetrazione inter-persona (post-smoothing, solo body_pose)
+        if not args.no_collision_fix:
+            print("\n--------------------------------------------------------------------------------")
+            print(" RAFFINAMENTO ANTI-COLLISIONE MULTI-GIOCATORE (POST-SMOOTHING)")
+            print("--------------------------------------------------------------------------------")
+            scene_parameters = resolve_scene_collisions(
+                scene_parameters=scene_parameters,
+                topology_per_player=topology_per_player,
+                filtered_3d_per_player=filtered_3d_per_player,
+                sorted_frames=sorted_frames,
+                sorted_players=sorted_players,
+                smpl_wrapper=smpl_wrapper,
+            )
+
+        # Step 5: Export mesh 3D (.OBJ + .MTL), campo completo, guardia pavimento Z >= 0 e salvataggio .pkl
         print("\n================================================================================")
         print(" ESPORTAZIONE MESH 3D SCENA MULTI-GIOCATORE (.OBJ + .MTL)")
         print("================================================================================")
@@ -245,6 +275,10 @@ def main():
         court_obj_path = os.path.join(world_obj_dir, 'court_and_cameras_world.obj')
         export_full_court_and_cameras_obj(court_obj_path, multiview_system, mtl_filename='world_materials.mtl')
 
+        ground_z = optimizer.ground_plane_z
+        floor_tol_m = 5e-4  # Tolleranza 0.5 mm (non altera i frame già entro tolleranza di bisezione)
+        clamped_entries = 0
+        total_entries = 0
         with torch.no_grad():
             for f_key in sorted_frames:
                 frame_players_verts = {}
@@ -259,6 +293,16 @@ def main():
                         transl=torch.tensor(p['transl'], device=smpl_wrapper.device)
                     )
                     verts_np = out['vertices'].squeeze(0).cpu().numpy()
+                    total_entries += 1
+                    if ground_z is not None:
+                        min_v_z = float(verts_np[:, 2].min())
+                        if min_v_z < ground_z - floor_tol_m:
+                            dz = ground_z - min_v_z
+                            p['transl'] = p['transl'].copy()
+                            p['transl'][:, 2] = p['transl'][:, 2] + dz
+                            verts_np[:, 2] = verts_np[:, 2] + dz
+                            clamped_entries += 1
+
                     frame_players_verts[player_name] = verts_np
 
                     single_obj_path = os.path.join(players_obj_dir, player_name, f"{player_name}_frame_{f_key}.obj")
@@ -267,6 +311,9 @@ def main():
                 world_frame_path = os.path.join(world_obj_dir, f"world_frame_{f_key}.obj")
                 save_multiplayer_world_frame_obj(frame_players_verts, faces, world_frame_path, mtl_filename='world_materials.mtl')
                 print(f"  [OBJ WORLD] Frame {f_key}: esportati {len(frame_players_verts)} giocatori in {world_frame_path}")
+
+            if ground_z is not None and clamped_entries > 0:
+                print(f"  [FLOOR] Ripristinato Z >= {ground_z:.3f}m post-processing su {clamped_entries}/{total_entries} frame-giocatore.")
 
         pkl_payload = {
             'scene_parameters': scene_parameters,
