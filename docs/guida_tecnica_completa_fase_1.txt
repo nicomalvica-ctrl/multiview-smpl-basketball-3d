@@ -1,0 +1,438 @@
+================================================================================
+ GUIDA TECNICA COMPLETA E INTUITIVA - FASE 1 (SINGLE-PLAYER)
+ RICOSTRUZIONE 3D MULTI-VISTA SMPL SU SINGOLO ATLETA (STATO FINALE CONGELATO)
+================================================================================
+
+1. OBIETTIVO DELLA FASE 1 E PANORAMICA DEL SISTEMA
+--------------------------------------------------------------------------------
+La Fase 1 del progetto ha avuto l'obiettivo di progettare, implementare e
+validare un motore completo di ricostruzione umana 3D multi-vista basato sul
+modello parametrico SMPL (una mesh anatomica di 6890 vertici), collocando
+l'atleta nel sistema di riferimento metrico reale del palazzetto (coordinate in
+metri, con piano del parquet a quota Z = 0 e asse Z rivolto verso l'alto).
+
+Scenario sperimentale della Fase 1:
+  - Soggetto: 1 singolo cestista isolato.
+  - Telecamere: 4 telecamere sincronizzate (out2, out5, out8, out13) a
+    risoluzione Full HD (1920x1080), frame rate 12 FPS (un fotogramma ogni
+    circa 83 millisecondi).
+  - Scene elaborate: 7 azioni valide (mocap_1.coco, mocap_2.coco, mocap_3.coco,
+    mocap_4.coco, mocap_6.coco, mocap_7.coco, mocap_8.coco), ciascuna da 48
+    frame temporali (336 frame totali), comprendenti sia gesti quasi statici
+    (tiro libero) sia movimenti rapidi (scatti, salti, terzo tempo, palleggi).
+    Le scene mocap_5 e mocap_9 sono escluse dal set di default per problemi nei
+    dati di partenza.
+  - Riferimenti di validazione: Ground Truth 3D triangolato multi-vista su
+    tutte e 7 le scene, riproiezione 2D sulle 4 telecamere e, per mocap_1.coco,
+    confronto esterno indipendente con il sistema ottico MoCap Qualisys
+    (file Nick_2.mat).
+
+
+2. SPIEGAZIONE COMPLETA E SCELTE PROGETTUALI PER OGNI FILE DI src/
+--------------------------------------------------------------------------------
+La cartella src/ della Fase 1 è organizzata in 10 moduli indipendenti. I primi
+4 moduli (smpl_setup.py, camera_model.py, triangulation.py, optimizer.py)
+costituiscono il nucleo matematico condiviso e identico byte per byte al 100%
+con la Fase 2.
+
+================================================================================
+2.1 smpl_setup.py — IL MODELLO ANATOMICO 3D
+================================================================================
+Funzionamento intuitivo:
+  Questo file fa da ponte tra il nostro programma e il modello umano parametrico
+  SMPL, caricandolo sulla scheda grafica (GPU/CUDA) per accelerare i calcoli.
+  Funziona come un "manichino digitale programmabile": quando gli si passano
+  quattro gruppi di parametri — la corporatura (betas, 10 parametri di forma
+  che controllano statura, peso e proporzioni), gli angoli delle articolazioni
+  (body_pose, 23 giunti espressi come vettori di rotazione), l'orientamento
+  globale del corpo nello spazio (global_orient) e la posizione del bacino nel
+  palazzetto (transl) — il modello esegue un passaggio in avanti (forward pass)
+  differenziabile e restituisce in uscita tre informazioni fondamentali:
+    - la superficie completa del corpo (6890 vertici 3D e relative facce);
+    - i 24 giunti interni nativi di SMPL (i "perni" interni su cui ruota lo
+      scheletro del manichino);
+    - i 17 giunti in stile COCO, ricavati calcolando una media pesata dei
+      vertici superficiali tramite una matrice di regressione lineare
+      (J_regressor_coco.npy).
+  Essendo tutto implementato in PyTorch, ogni modifica ai parametri può essere
+  derivata automaticamente per guidare l'ottimizzatore durante il fitting.
+
+Scelte progettuali e motivazioni:
+  - Scelta del modello gender='male' invece di 'neutral': il modello neutro ha
+    spalle più strette e un bacino più largo rispetto a un atleta maschio.
+    Passare al modello maschile riduce subito lo scarto anatomico sul busto e
+    migliora la fedeltà della posa senza aggiungere parametri extra.
+  - Disattivazione della PCA sulle mani (use_pca=False): mantiene lo spazio
+    delle rotazioni articolari diretto, esplicito e uniforme per tutti i 23
+    giunti del corpo.
+  - Patch silenziosa di compatibilità (Python 3.11+ e NumPy 2.x): le librerie
+    storiche su cui si appoggia SMPL (come chumpy) richiamano vecchie funzioni
+    rimosse nelle versioni moderne di Python e NumPy. La patch all'inizio del
+    file ripristina questi alias in modo pulito e silenzioso (evitando i
+    FutureWarning su terminale) senza dover degradare l'ambiente Python.
+  - Incapsulamento in una classe dedicata (SMPLWrapper): isola completamente
+    la libreria smplx dal resto del codice, rendendo il file identico al 100%
+    tra Fase 1 e Fase 2.
+
+================================================================================
+2.2 camera_model.py — LA GEOMETRIA DELLE TELECAMERE
+================================================================================
+Funzionamento intuitivo:
+  Rappresenta fisicamente ogni telecamera del palazzetto tramite la classe
+  CameraNode e le gestisce tutte insieme in un unico registro centralizzato
+  (MultiViewGeometry). Per ciascuna telecamera legge i file JSON di
+  calibrazione e carica due famiglie di parametri:
+    - parametri intrinseci: matrice K (lunghezza focale fx, fy e centro ottico
+      cx, cy) e vettore D (coefficienti di distorsione radiale e tangenziale
+      della lente);
+    - parametri estrinseci: vettore di rotazione rvec (convertito in matrice
+      di rotazione 3x3 tramite formula di Rodrigues) e vettore di traslazione T
+      rispetto al sistema di riferimento del campo.
+  Da questi dati calcola la posizione reale della telecamera nel palazzetto in
+  metri (C_world = -R^T * T) e la matrice di proiezione lineare P = K[R|T]
+  (3x4), che permette di trasformare qualsiasi punto 3D del campo nel
+  corrispondente pixel sull'immagine. Offre inoltre la funzione fondamentale di
+  rettifica (undistort_points): prende i punti 2D annotati sull'immagine reale
+  (incurvata dalla lente) e li riporta in uno spazio pinhole ideale privo di
+  distorsione. Infine esporta tutte le matrici in un file compatto
+  (multiview_geometry.npz) pronto per gli stadi successivi.
+
+Scelte progettuali e motivazioni:
+  - Conversione automatica millimetri -> metri: i file di calibrazione della
+    Fase 1 salvano le traslazioni in millimetri, mentre quelli della Fase 2 in
+    metri. Controllando l'ordine di grandezza della norma del vettore di
+    traslazione (> 100), il modulo converte automaticamente tutto in metri,
+    rendendo il codice robusto e identico tra le due fasi.
+  - Priorità automatica a ba_calib.json (prefer_ba=True): all'avvio il modulo
+    cerca prima la calibrazione migliorata dal Bundle Adjustment e ripiega su
+    camera_calib.json solo se non esiste ancora. Inoltre cerca automaticamente
+    in più percorsi (calib/ e calibration/) per compatibilità totale con la
+    Fase 2.
+  - Rettifica dei keypoint 2D gestendo i NaN in sicurezza: rimuovere la
+    distorsione ottica a monte trasforma i punti in raggi perfettamente dritti,
+    permettendo a triangolazione e ottimizzatore di usare proiezioni lineari
+    velocissime e differenziabili, senza mai andare in errore sui giunti
+    mancanti (NaN).
+
+================================================================================
+2.3 data_loader.py — LETTURA E SINCRONIZZAZIONE DELLE ANNOTAZIONI 2D
+================================================================================
+Funzionamento intuitivo:
+  Legge il file _annotations.coco.json di ciascuna scena e trasforma le
+  annotazioni grezze in strutture ordinate e pronte per la geometria 3D. Per
+  ogni immagine elencata nel JSON interpreta il nome del file (ad esempio
+  out2_frame_0001) per capire a quale telecamera e a quale istante temporale
+  appartiene, recupera le annotazioni associate, estrae i 18 giunti 2D
+  dell'atleta e li sincronizza tra le 4 telecamere per ogni singolo frame
+  (da 0001 a 0048). In uscita restituisce un dizionario temporale indicizzato
+  per frame e per telecamera, pronto per essere rettificato e triangolato.
+
+Scelte progettuali e motivazioni:
+  - Rimappatura dinamica su CANONICAL_18_JOINTS: diversi dataset o strumenti di
+    annotazione possono salvare i 18 giunti in ordini differenti. Leggendo i
+    nomi dei giunti direttamente dai metadati del JSON e riordinandoli sempre
+    nello stesso ordine canonico (da 00:Hips a 17:LHand), si evitano errori
+    silenziosi di scambio tra giunti e si garantisce l'allineamento perfetto
+    con triangolazione, ottimizzatore e Fase 2.
+  - Pulizia immediata in matrice (18, 3) con NaN: i giunti non annotati (v=0) o
+    con coordinate nulle [0, 0] vengono subito marcati come NaN, mantenendo
+    intatto il flag di visibilità (v=2 pienamente visibile, v=1 parzialmente
+    occluso) nella terza colonna per poterlo pesare diversamente nei moduli
+    successivi.
+  - Selezione automatica del soggetto principale: se in un fotogramma compaiono
+    per errore più annotazioni, viene selezionata automaticamente quella con
+    più giunti pienamente visibili (v=2) e area del bounding box maggiore.
+  - Nessuna decodifica dei file .jpg in fase di caricamento: leggere solo il
+    JSON senza aprire le immagini da disco rende il caricamento istantaneo.
+
+================================================================================
+2.4 bundle_adjustment.py — RICALIBRAZIONE GLOBALE DELLE TELECAMERE
+================================================================================
+Funzionamento intuitivo:
+  La calibrazione statica iniziale (camera_calib.json) viene calcolata
+  separatamente per ciascuna telecamera osservando solo i punti disegnati
+  sul parquet del campo, che giacciono tutti su un unico piano (quota Z = 0).
+  Calibrare solo su una superficie piatta crea un'ambiguità geometrica:
+  distanza, inclinazione e focale (zoom) possono compensarsi a vicenda a
+  terra, ma appena ci si alza a 1-2 metri di altezza (dove si muovono busto,
+  spalle e testa dell'atleta) anche un piccolo errore di inclinazione si
+  amplifica come una leva (ad esempio out8 sbagliava di oltre 45 pixel sui
+  giunti).
+
+  Questo modulo risolve il problema ottimizzando contemporaneamente tutte e 4
+  le telecamere come un unico sistema 3D. Per ogni telecamera gestisce 15
+  parametri (6 estrinseci di posizione e rotazione + 9 intrinseci di focale,
+  centro ottico e distorsione della lente) attraverso un ottimizzatore non
+  lineare (SciPy Trust-Region Reflective, TRF): a ogni iterazione confronta
+  dove le telecamere proiettano i punti nello spazio 2D e 3D rispetto alle
+  osservazioni reali, stima come reagisce l'errore a piccoli ritocchi di ogni
+  parametro (tramite differenze finite) e aggiorna l'intero rig con passi
+  controllati dentro una regione di fiducia.
+
+  Per guidare l'aggiustamento combina due fonti complementari:
+  - I 64 corner fissi del campo (Z = 0), di cui conosciamo le coordinate
+    reali in metri: fanno da ancora metrica e impediscono al sistema di
+    ruotare, spostarsi o cambiare scala rispetto al palazzetto.
+  - I giunti dell'atleta distribuiti in altezza: non avendo un Ground Truth
+    3D esterno, vengono ricavati per consenso dalle annotazioni 2D più pulite
+    (visibilità v = 2 su almeno 3 camere) tramite triangolazione
+    Leave-One-Out, in modo che le camere sane correggano automaticamente
+    quelle fuori fase.
+
+  L'ottimizzazione avviene in due passaggi (Two-Pass): prima si riallineano
+  solo posizione e rotazione delle telecamere, poi si ricalcolano i giunti 3D
+  di consenso con le camere ormai coerenti e infine si rifiniscono insieme
+  estrinseci e intrinseci. Al termine il modulo salva le nuove calibrazioni
+  in ba_calib.json e genera il report comparativo ba_report.txt.
+
+Scelte progettuali e motivazioni:
+  - Strategia Two-Pass (Pass 1 solo estrinseci -> Pass 2 estrinseci+intrinseci):
+    se si lasciassero libere subito anche focale e distorsione mentre la posa
+    della camera è ancora imprecisa, il solver deformerebbe artificialmente la
+    lente per compensare uno spostamento rigido. Il Pass 1 sistema prima la
+    posa; poi si ri-triangolano i giunti con le pose pulite e nel Pass 2 si
+    rifiniscono anche le lenti con un "elastico" di regolarizzazione
+    (lambda_intr_reg = 10.0) attorno ai parametri di fabbrica.
+  - Quattro obiettivi bilanciati con loss robusta di Huber:
+      * court/2d (peso 5.0, Huber 10 px) e court/3d_tri (peso 1.0, Huber 5 cm):
+        ancorano il sistema di riferimento al parquet reale in metri;
+      * mocap/2d (peso 2.0, Huber 8 px) e mocap/3d_tri (peso 1.0, Huber 5 cm):
+        vincolano il volume 3D sopra il campo.
+    La loss di Huber agisce come un ammortizzatore: per errori piccoli è
+    quadratica (massima precisione), ma per errori grandi cresce solo
+    linearmente, impedendo ai corner rumorosi di out8 di rovinare la
+    calibrazione.
+  - Campionamento bilanciato a 4 frame per scena (top_k_per_scene = 4):
+    mantiene l'equilibrio ottimale tra campo (9.07 px) e giunti (6.12 px,
+    guadagno +63.7%), elimina il bias sulla sola mocap_1.coco e migliora tutte
+    le metriche contro il riferimento esterno Qualisys.
+  - Modalità --report-only: permette di rigenerare ba_report.txt dai file
+    ba_calib.json già salvati senza dover rilanciare l'ottimizzazione.
+
+================================================================================
+2.5 triangulation.py — RICOSTRUZIONE 3D ROBUSTA DELLO SCHELETRO GREZZO
+================================================================================
+Funzionamento intuitivo:
+  Trasforma le coordinate 2D rettificate delle 4 telecamere nello scheletro 3D
+  grezzo a 18 giunti per ogni frame. Geometricamente, ogni osservazione 2D
+  traccia un raggio ottico nello spazio; il punto 3D si trova nel punto di
+  minima distanza da tutti i raggi (algoritmo DLT — Direct Linear Transform,
+  risolto tramite decomposizione SVD). Quando sono disponibili 3 o 4 viste,
+  l'algoritmo cerca prima il consenso più pulito e poi raffina la stima pesando
+  ciascuna vista in base al suo errore di riproiezione. Dopo aver triangolato
+  tutti i 48 frame della sequenza, applica un breve pre-processing temporale
+  per colmare eventuali buchi di occlusione e smorzare le micro-vibrazioni
+  prima del fitting SMPL.
+
+Scelte progettuali e motivazioni:
+  - Priorità assoluta ai punti pienamente visibili (v=2): se almeno 2 camere
+    vedono chiaramente un giunto (v=2), si usano solo quelle (peso 1.0). I
+    punti parzialmente occlusi (v=1, peso 0.35) entrano in gioco solo come
+    ripiego quando le viste pulite non bastano.
+  - Consenso Leave-One-Out (LOO) + Raffinamento IRLS di Cauchy (sigma = 16 px):
+    con 3 o 4 viste, il modulo prova prima a escludere una telecamera alla
+    volta scegliendo il candidato 3D che minimizza la mediana degli errori di
+    riproiezione. Poi esegue 5 iterazioni pesate (IRLS) in cui le camere
+    concordi pesano molto e quelle leggermente scostate vengono attenuate.
+  - Filtro temporale zero-phase specifico per la Fase 1 (apply_lowpass=True,
+    max_interp_gap=4): poiché le riprese durano 48 frame continui a 12 FPS,
+    interpolare buchi fino a 4 frame e applicare una media simmetrica a 3 punti
+    (0.22 / 0.56 / 0.22) elimina gli spike isolati di triangolazione senza
+    introdurre ritardo temporale.
+  - Interruttori unificati con la Fase 2: il file contiene già anche le difese
+    anti-outlier della Fase 2, tenute spente in Fase 1 (enable_anti_outlier=
+    False) perché le riprese controllate su singolo atleta non presentano
+    occlusioni incrociate né outlier da 10 metri.
+
+================================================================================
+2.6 optimizer.py — RETARGETING ANATOMICO, FITTING SMPL 3D+2D E SMOOTHING SO(3)
+================================================================================
+Funzionamento intuitivo:
+  È il cuore dell'intero sistema (identico al 100% tra Fase 1 e Fase 2).
+  Adatta il modello rigido SMPL allo scheletro triangolato e alle 4 viste 2D
+  attraverso una sequenza modulare in tre passi:
+    1) Calibrazione unica per sequenza (calibrate_shape_from_sequence): guarda
+       tutti i 48 frame insieme per stimare una sola volta la corporatura fissa
+       dell'atleta (betas[0:10]) e 6 parametri topologici che traducono i
+       giunti interni di SMPL nei 18 giunti annotati sul campo.
+    2) Inizializzazione rigida multi-yaw frame-per-frame (Stadio 1): esegue uno
+       sweep su 360 gradi sui giunti rigidi del tronco con punteggio robusto di
+       Geman-McClure e traslazione mediana, confrontando in forma chiusa il
+       frame corrente con la continuità del frame precedente per evitare
+       ribaltamenti o salti di segno a +/- 180 gradi.
+    3) Ottimizzazione articolare completa (Stadio 2, Adam + decadimento coseno
+       del learning rate): muove le 23 articolazioni di SMPL bilanciando
+       fedeltà 3D, fedeltà 2D sulle 4 telecamere, direzioni ossee, contatto con
+       il pavimento, limiti articolari fisiologici e continuità temporale,
+       chiudendo con una proiezione geometrica esatta sul parquet (Z >= 0).
+  Contiene inoltre la funzione di post-processing temporale adattivo
+  smooth_smpl_sequence sullo spazio tangente di SO(3).
+
+Scelte progettuali e motivazioni:
+  - Leggibilità e modularità del codice: tutti gli indici dei 23 giunti di
+    body_pose sono definiti tramite costanti anatomiche esplicite (BP_HIPS,
+    BP_KNEES, BP_ANKLES, BP_SPINE, BP_NECK_HEAD, BP_DISTAL_TEMPORAL, ecc.);
+    compute_loss è scomposta in 6 helper nominati che rispecchiano 1-a-1 i
+    termini dell'equazione obiettivo, e i limiti articolari fisiologici
+    (compute_anatomical_limits_loss) sono estratti in una funzione condivisa.
+  - Retargeting ai 18 giunti virtuali con 6 parametri topologici e giunto Head
+    centrato: fonde i 24 giunti nativi SMPL con i 17 giunti COCO-17 calibrando
+    spine_alpha (+ curvatura vertebrale reale SMPL), hip_width_scale,
+    shoulder_width_scale, pelvis_base_axial_offset, hip_axial_offset e
+    hips_sagittal_offset. Il giunto 11:Head è centrato sul cranio (55% testa
+    SMPL + 45% punto medio delle 2 orecchie COCO), escludendo gli occhi e la
+    coppia (10, 11) da LIMB_DIR_PAIRS per eliminare la leva sagittale sul collo.
+  - Calibrazione generalizzata di betas[0:10] con metriche adimensionali del
+    tronco: parte da prior neutro (betas = 0) con limiti simmetrici [-2.0, 2.0]
+    su betas[1:10] e guida statura/proporzioni su segmenti e catene ossee
+    invarianti alla quota delle anche. Un prior geometrico adimensionale sui
+    vertici del tronco in T-pose (torso_shape_prior = 1.0, normalizzato sulla
+    statura H, con beta[0] staccato dal gradiente) mantiene naturale il profilo
+    torace/addome/arco lombare in modo agnostico al genere del modello.
+  - Funzione di costo ibrida 3D + 2D + pavimento reale sui vertici:
+      * 3D robusto: Geman-McClure + SmoothL1/Huber (beta = 0.35 m), equivalente
+        a MSE puro sugli errori normali e lineare sugli outlier evidenti;
+      * 2D multi-vista (reproj_2d = 0.025, sigma = 20 px) con peso ridotto
+        (0.25) sui keypoint parzialmente occlusi (v=1);
+      * vincolo fisico a terra (ground_pen = 180.0, ground_margin_m = 0.0)
+        calcolato direttamente sui 40 vertici più bassi della mesh (suola reale)
+        più proiezione esatta min_v_z >= 0.0 a fine fit().
+  - Limiti articolari fisiologici ampi: controllano anche, ginocchia, gomiti,
+    colonna (Spine1/2/3) e collo/testa, lasciando liberi scatti e salti ma
+    impedendo iperestensioni, lordosi accentuate e mento verso l'alto.
+  - Anti-tremolio conservativo per i 12 FPS (Fase 1):
+      * Continuità temporale robusta (temporal_loss_mode = 'huber',
+        temp_vel_pose = 0.45, temp_vel_transl = 0.15) con peso 2.5x sulle
+        estremità distali (caviglie, piedi, polsi, mani): frena il
+        micro-tremolio statico ma diventa lineare sui movimenti rapidi.
+      * Smoothing adattivo zero-phase su SO(3) a 5 frame (smooth_smpl_sequence):
+        opera sulle rotazioni relative R_t^T * R_{t+k} (immune ai salti +/- pi)
+        e misura il moto con differenze a lag pari (nulle sul jitter alternato).
+        Sui giunti fermi applica il kernel gaussiano [1, 4, 6, 4, 1]/16, mentre
+        sui gesti esplosivi (salti, terzo tempo, palleggi) passa al kernel
+        Savitzky-Golay cubico [-3, 12, 17, 12, -3]/35 preservando i picchi.
+
+================================================================================
+2.7 run_pipeline.py — IL DIRETTORE D'ORCHESTRA
+================================================================================
+Funzionamento intuitivo:
+  È lo script principale che l'utente lancia da terminale. Collega in 5 step
+  ordinati tutti i moduli per ciascuna delle 7 scene di default:
+    Step 1: pre-triangolazione LOO+IRLS e filtraggio zero-phase 3D;
+    Step 2: calibrazione globale di forma (betas) e 6 parametri topologici;
+    Step 3: fitting SMPL sequenziale 3D+2D con warm-start predittivo;
+    Step 4: smoothing adattivo zero-phase su SO(3) (min_frames = 5);
+    Step 5: esportazione mesh 3D (.obj), campo e telecamere di riferimento
+            (court_and_cameras_world.obj), garanzia pavimento Z >= 0 post-
+            smoothing e salvataggio di smpl_params.pkl.
+
+Scelte progettuali e motivazioni:
+  - Separazione netta tra generazione e validazione (speculare alla Fase 2):
+    run_pipeline.py esporta tutti gli asset 3D della scena (incluso
+    court_and_cameras_world.obj), così la scena è subito pronta per Blender
+    senza dover lanciare prima validate.py.
+  - Garanzia pavimento Z >= 0 post-smoothing: se lo smoothing adattivo abbassa
+    di qualche millimetro il vertice più basso della mesh sotto Z = 0, il delta
+    verticale viene ripristinato sia sui vertici esportati in .obj sia in
+    transl[:, 2] dentro smpl_params.pkl (intervenuto su 83/336 frame).
+  - Filtro active_cameras: mantiene sempre allineati gli indici tra matrici P e
+    osservazioni 2D anche in caso di telecamera mancante.
+  - Auto-BA trasparente ed export .obj accelerato (preformat_faces_obj).
+
+================================================================================
+2.8 validate.py — PAGELLA QUANTITATIVA E CONFRONTO CON QUALISYS
+================================================================================
+Funzionamento intuitivo:
+  Carica i risultati salvati da run_pipeline.py (smpl_params.pkl), rigenera le
+  mesh e i 18 giunti virtuali SMPL su ogni frame (ripristinando lo stato
+  topologico calibrato), calcola le metriche 3D (in millimetri) e 2D sulle 4
+  telecamere (in pixel, con prefer_ba=True esplicito), salva metrics_report.txt
+  e richiama visualization.py per produrre i video di controllo.
+
+Scelte progettuali e motivazioni:
+  - Quattro metriche 3D complementari:
+      * W-MPJPE (World MPJPE): errore 3D assoluto nel palazzetto;
+      * RA-MPJPE (Root-Aligned): errore 3D dopo centratura sul baricentro dei
+        giunti validi del frame;
+      * PA-MPJPE (Procrustes-Aligned): errore 3D dopo allineamento di similarità
+        ottimale (isola la pura precisione anatomica della posa);
+      * MSE 3D (in mm^2): mette in risalto eventuali picchi o singoli frame.
+  - Validazione esterna con Qualisys MoCap (Nick_2.mat) su mocap_1.coco:
+    allinea i 18 segmenti QTM in 3 fasi documentate (ricerca finestra
+    temporale, rototraslazione rigida globale Kabsch SVD, compensazione
+    dell'offset statico medio per giunto tra rig Qualisys e SMPL-18 per
+    isolare l'errore dinamico).
+  - Valutazione 2D solo sui giunti pienamente visibili (v=2).
+
+================================================================================
+2.9 visualization.py — RENDERING VIDEO E CAMPO 3D DI RIFERIMENTO
+================================================================================
+Funzionamento intuitivo:
+  Traduce i numeri e le mesh 3D in strumenti visivi immediati:
+    - video multi-vista a griglia (smpl_projection_4cams.mp4) e video singoli
+      Full HD (out2 e out8) con la mesh SMPL semi-trasparente sovrapposta al
+      filmato reale e il punto rosso sul bacino;
+    - video 3D sintetico (smpl_3d_world_court.mp4) con vista metà campo + 4
+      telecamere a sinistra e zoom sull'avatar ombreggiato a destra;
+    - modello 3D statico del campo e delle telecamere (court_and_cameras_world.obj)
+      esportato da run_pipeline.py per Blender o MeshLab.
+
+Scelte progettuali e motivazioni:
+  - Rendering 3D interamente in OpenCV/NumPy (senza OpenGL/PyRender): funziona
+    nativamente via SSH su server Linux headless, con Back-Face Culling,
+    Painter's Algorithm, ombreggiatura Lambertiana e ombra sul parquet.
+  - Proiezione con distorsione reale (cv2.projectPoints con K e D) sui video.
+
+================================================================================
+2.10 plot_skeleton_topologies.py — DIAGNOSTICA VISIVA DELLE 4 TOPOLOGIE
+================================================================================
+Funzionamento intuitivo:
+  Dato un frame ricostruito (es. mocap_1.coco, frame 0001), genera 6 immagini
+  PNG a 300 DPI (4 singole, 1 confronto a 4 pannelli e 1 sovrapposizione
+  fronte/laterale/zoom busto) che mettono a confronto SMPL_MALE (24), COCO-17,
+  18 Giunti Virtuali e 18 Giunti Reali Triangolati sulla silhouette SMPL.
+
+Scelte progettuali e motivazioni:
+  - Allineamento completo alla nuova definizione di Head: classifica gli occhi
+    COCO (1: L_Eye, 2: R_Eye) come "unused" e riporta in legenda "2 orecchie
+    COCO (L/R_Ear -> 45% Head)", in piena coerenza con optimizer.py.
+  - Proiezione ortografica allineata all'atleta, algoritmo anti-sovrapposizione
+    delle etichette e modalità headless (Agg).
+
+
+3. RISULTATI FINALI CONSOLIDATI DELLA FASE 1 (STATO CONGELATO)
+--------------------------------------------------------------------------------
+3.1 Risultati del Bundle Adjustment (7 scene, 4 frame/scena, 4 telecamere):
+    - Court 2D Mean : 11.33 -> 9.07 px  (Delta: -2.26 px | Guadagno: +20.0%)
+    - MoCap 2D Mean : 16.84 -> 6.12 px  (Delta: -10.73 px | Guadagno: +63.7%)
+    - MoCap 2D RMSE : 25.37 -> 9.70 px  (Delta: -15.67 px | Guadagno: +61.8%)
+    Dettaglio MoCap 2D dopo BA:
+      out2: 10.42 px | out5: 3.93 px | out8: 7.54 px | out13: 2.62 px
+
+3.2 Risultati di Validazione 3D e 2D sulle 7 scene (336 frame totali):
+    Scena        | T-pose H | Clamp Z>=0 | W-MPJPE (mm)    | RA-MPJPE | PA-MPJPE | MSE (mm^2) | 2D MPJPE
+    -----------------------------------------------------------------------------------------------------
+    mocap_1.coco | 185.7 cm |   12 / 48  | 25.64 (+/-2.76) | 24.88 mm | 24.19 mm |  281.1     | 7.30 px
+    mocap_2.coco | 185.6 cm |    7 / 48  | 20.70 (+/-3.77) | 20.54 mm | 19.38 mm |  200.3     | 7.29 px
+    mocap_3.coco | 182.7 cm |    0 / 48  | 28.34 (+/-4.09) | 28.48 mm | 25.88 mm |  394.8     | 7.42 px
+    mocap_4.coco | 187.7 cm |   15 / 48  | 24.29 (+/-2.11) | 23.51 mm | 22.13 mm |  247.7     | 6.72 px
+    mocap_6.coco | 181.1 cm |   33 / 48  | 34.78 (+/-3.15) | 32.32 mm | 32.14 mm |  534.0     | 8.62 px
+    mocap_7.coco | 180.6 cm |   16 / 48  | 37.49 (+/-7.66) | 34.73 mm | 33.73 mm |  667.3     | 9.93 px
+    mocap_8.coco | 186.3 cm |    0 / 48  | 27.56 (+/-6.03) | 25.00 mm | 23.31 mm |  355.2     | 8.47 px
+    -----------------------------------------------------------------------------------------------------
+    MEDIA 7 SC.  | 184.2 cm |   83 / 336 | 28.40 mm        | 27.07 mm | 25.82 mm |  382.9     | 7.96 px
+
+    Confronto esterno su mocap_1.coco vs Qualisys MoCap 3D (Nick_2.mat):
+      - W-MPJPE: 36.01 mm | RA-MPJPE: 32.23 mm | PA-MPJPE: 29.79 mm
+      - MSE 3D : 818.2 mm^2
+      (Nota: l'introduzione dello smoothing adattivo SO(3) e della loss
+      temporale Huber ha migliorato l'allineamento rispetto al MoCap ottico
+      Qualisys, portando PA-MPJPE da 30.37 mm a 29.79 mm e abbattendo il
+      tremolio visivo su piedi e avambracci in Blender.)
+
+3.3 Comandi operativi (da ~/tirocinio/src, ambiente venv):
+    - Solo ricalibrazione BA : python bundle_adjustment.py
+    - Pipeline completa      : python run_pipeline.py && python validate.py
+    - Grafici topologie PNG  : python plot_skeleton_topologies.py --scene mocap_1.coco --frame 0001
+================================================================================
+
