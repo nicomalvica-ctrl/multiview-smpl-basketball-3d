@@ -1,0 +1,381 @@
+================================================================================
+ GUIDA TECNICA COMPLETA E INTUITIVA - FASE 2 (SCALE-UP MULTI-PLAYER 5 VS 5)
+ DIFFERENZE CON LA FASE 1, SCELTE PROGETTUALI E RISULTATI FINALI (CONGELATO)
+================================================================================
+
+1. DAL LABORATORIO ALLA PARTITA REALE: COSA CAMBIA RISPETTO ALLA FASE 1
+--------------------------------------------------------------------------------
+La Fase 2 rappresenta lo scale-up dell'architettura sviluppata nella Fase 1:
+non più un singolo atleta isolato in condizioni controllate, ma una vera azione
+di partita 5 contro 5 (10 giocatori simultanei in campo) ripresa a campo intero.
+
+Il punto di forza architetturale del progetto è che la Fase 2 NON è un secondo
+programma riscritto da zero: utilizza esattamente lo stesso motore matematico
+della Fase 1 (4 moduli core identici byte per byte al 100% e stesso scheletro
+canonico a 18 giunti), esteso con un modulo anti-collisione inter-persona
+(collision_resolver.py) e pochi interruttori di configurazione per affrontare
+6 nuove sfide fisiche assenti in Fase 1:
+
+  1) 10 soggetti simultanei e forti occlusioni incrociate: i cestisti si
+     coprono a vicenda sotto canestro; alcuni giocatori (come Red_13 e Red_23)
+     risultano visibili solo da 3 telecamere invece che da 5 o 6.
+  2) Contatti fisici e compenetrazioni tra mesh: fitting indipendenti su 10
+     giocatori vicini possono far compenetrare braccia e busti nelle fasi di
+     blocco o marcatura stretta (es. Red_11, White_13 e White_22 in hpe_09).
+  3) Riprese grandangolari 4K a campo intero (28 x 15 m): le camere distano
+     22-25 metri dal gioco. A questa distanza 1 pixel equivale a 8-10 mm reali,
+     quindi anche una normale incertezza di annotazione di 3-4 pixel su divise
+     larghe genera un rumore fisico irriducibile di 30-40 mm.
+  4) Clip brevi a 5 FPS (5 frame separati da 200 ms): in 200 ms un cestista in
+     corsa percorre quasi un metro. I filtri temporali passabasso della Fase 1
+     sfuocherebbero gli scatti reali e vanno quindi tenuti spenti sulle clip da
+     5 frame.
+  5) Annotazioni 2D con outlier grossolani: nella scena hpe_02.coco la camera
+     out1 contiene etichette gravemente errate su White_10 e White_13 (RMSE
+     189 px), capaci di far collassare la triangolazione classica (spike a
+     10-14 metri dal giocatore).
+  6) Desincronizzazione hardware di una telecamera (out5): scoperta partendo
+     da un'anomalia nel report del Bundle Adjustment, dove out5 risultava
+     precisissima sui 20 corner fissi del campo (5.24 px) ma bloccata sui
+     giocatori in movimento (da 18.21 a 17.99 px, appena +1.2% di guadagno).
+     La verifica Leave-One-Camera-Out ha confermato che solo su out5 l'errore
+     più che raddoppia sui giunti in corsa (10.5 -> 24.1 px), con residui
+     correlati alla direzione di movimento (+0.763) e un ritardo stimato di
+     +48.3 ms rispetto alle altre 5 camere (dettagli nella sez. 3.2).
+
+Scenario sperimentale della Fase 2:
+  - Soggetti: 10 giocatori per scena (Red_7, Red_9, Red_11, Red_13, Red_23,
+    White_10, White_11, White_13, White_22, White_27).
+  - Scene elaborate: 4 scene di partita (hpe_01.coco, hpe_02.coco, hpe_07.coco,
+    hpe_09.coco), 5 frame per scena, per un totale di 200 istanze
+    giocatore-frame.
+  - Telecamere: 6 camere nel Bundle Adjustment (out1, out2, out3, out4, out5,
+    out7); 5 camere sincronizzate in triangolazione, fitting e validazione
+    (escludendo out5).
+  - Riferimenti di validazione: Ground Truth 3D triangolato multi-vista su
+    tutte e 4 le scene (per ciascuno dei 10 giocatori), riproiezione 2D sulle
+    5 telecamere sincronizzate e verifica geometrica di contatto a terra
+    (Z >= 0) e anti-compenetrazione su tutti i 200 frame-giocatore.
+
+
+2. SPIEGAZIONE COMPLETA E SCELTE PROGETTUALI PER OGNI FILE DI src/
+--------------------------------------------------------------------------------
+La cartella src/ della Fase 2 è organizzata negli stessi 10 moduli della Fase 1
+più il modulo dedicato anti-collisione (collision_resolver.py, 11 moduli in
+totale), suddivisi qui in base al loro rapporto con la prima fase.
+
+--- A) I 4 MODULI IDENTICI AL 100% ALLA FASE 1 (VERIFICATI CON diff) ---
+
+================================================================================
+2.1 smpl_setup.py — IL MODELLO ANATOMICO 3D (INVARIATO)
+================================================================================
+Funzionamento intuitivo:
+  Carica il modello umano parametrico SMPL sulla scheda grafica (GPU/CUDA) e
+  fornisce, per ciascuno dei 10 giocatori della scena, la superficie a 6890
+  vertici, i 24 giunti interni nativi e i 17 giunti COCO-17 tramite passaggio
+  in avanti (forward pass) differenziabile in PyTorch.
+
+Scelte progettuali e motivazioni:
+  - Identico byte per byte alla Fase 1: il modello gender='male' (con
+    use_pca=False e patch silenziosa per Python 3.11+ e NumPy 2.x) rappresenta
+    in modo uniforme e fedele la morfologia dei cestisti anche nello scenario
+    5 contro 5.
+
+================================================================================
+2.2 camera_model.py — LA GEOMETRIA DELLE TELECAMERE (INVARIATO)
+================================================================================
+Funzionamento intuitivo:
+  Gestisce posizione reale nel palazzetto (C_world), matrice di proiezione
+  lineare P = K[R|T] e rettifica della distorsione ottica (undistort_points)
+  per le 6 telecamere della Fase 2 (out1, out2, out3, out4, out5, out7),
+  esportando l'intero rig nel file compatto multiview_geometry.npz.
+
+Scelte progettuali e motivazioni:
+  - Compatibilità nativa tra le due fasi: grazie agli helper find_calib_file e
+    find_court_points_file e al rilevamento automatico dell'unità di misura
+    (metri vs millimetri), individua automaticamente la diversa struttura di
+    cartelle della Fase 2 (calibration/static_calib.json,
+    annotations/court_points.json e ba_calib.json dopo il BA) restando
+    identico al 100% alla Fase 1.
+
+================================================================================
+2.3 optimizer.py — RETARGETING ANATOMICO E FITTING SMPL 3D+2D (CODICE UNICO)
+================================================================================
+Funzionamento intuitivo:
+  Applica a ciascuno dei 10 giocatori della scena lo stesso processo modulare
+  della Fase 1: calibrazione unica per atleta su betas[0:10] (con metriche
+  adimensionali del tronco in T-pose) e 6 parametri topologici, giunto Head
+  centrato sulle 2 orecchie COCO, inizializzazione rigida multi-yaw robusta
+  (Stadio 1), ottimizzazione articolare completa Adam con SmoothL1/Huber 3D,
+  limiti articolari fisiologici condivisi e proiezione esatta sul parquet
+  Z >= 0 (Stadio 2).
+
+Scelte progettuali e motivazioni:
+  - Stesso identico file sorgente della Fase 1 con override dedicati al 4K
+    multi-player a 5 FPS (passati tramite OPTIMIZER_PHASE2_CONFIG da
+    run_pipeline.py):
+      * reproj_2d = 0.012 (anziché 0.025) e reproj_2d_gm_sigma = 18.0 px
+        (anziché 20.0 px): bilanciano il peso della riproiezione 2D su 5 viste
+        4K evitando che il rumore dei pixel prevalga sul 3D;
+      * temp_vel_pose = 0.06, temp_vel_transl = 0.01 e
+        temporal_loss_mode = 'l2' (anziché 'huber' con 0.45 / 0.15): su clip
+        a 5 FPS (200 ms tra un frame e l'altro) la regolarizzazione temporale
+        deve restare leggerissima per non frenare gli scatti in corsa;
+      * hip_width_max = 2.85 (anziché 2.50) e beta0_min = -3.0 (anziché -2.5):
+        ospitano cestisti molto alti (fino a ~200 cm, es. White_10) o con anche
+        annotate più larghe.
+  - Funzione smooth_smpl_sequence (smoothing adattivo SO(3) a 5 frame) presente
+    nel modulo condiviso ma inattiva sulle clip da 5 frame della Fase 2 grazie
+    alla soglia MIN_FRAMES_FOR_SO3_SMOOTH = 8 (si attiverebbe automaticamente
+    su eventuali clip future più lunghe).
+
+================================================================================
+2.4 triangulation.py — TRIANGOLAZIONE ROBUSTA CON BARRIERE ANTI-OUTLIER
+================================================================================
+Funzionamento intuitivo:
+  Incrocia i raggi 2D rettificati delle 5 telecamere sincronizzate per
+  ricostruire lo scheletro 3D grezzo a 18 giunti di ogni giocatore, attivando
+  una catena di controlli geometrici e anatomici per bloccare punti fuori
+  campo, occlusioni incrociate e annotazioni gravemente corrotte (come quelle
+  di out1 in hpe_02.coco).
+
+Scelte progettuali e motivazioni:
+  - Attivazione di enable_anti_outlier=True con 5 barriere progressive:
+      1) Cheiralità e volume fisico del campo (X in [-17.5, 17.5] m,
+         Y in [-11.5, 11.5] m, Z in [-0.35, 2.85] m).
+      2) Pair Fallback oltre al LOO: se ci sono almeno 4 viste e l'errore
+         mediano Leave-One-Out supera 25 px, testa tutte le coppie di camere
+         prima del raffinamento IRLS di Cauchy (sigma = 16 px).
+      3) Validazione fisica finale: rigetta triangolazioni su 2 sole viste con
+         errore di riproiezione superiore a 65 px.
+      4) Coerenza radiale del corpo: scarta qualsiasi giunto oltre 1.35 m dal
+         centro mediano dello scheletro del giocatore.
+      5) Pruning cinematico dal tronco alle estremità: verifica prima il blocco
+         rigido del tronco (Hips-RHip/LHip <= 0.32 m, RHip-LHip <= 0.48 m), poi
+         risale gli arti dal giunto prossimale al distale (femore <= 0.65 m,
+         tibia <= 0.62 m, braccio <= 0.50 m).
+  - Spegnimento del filtro passabasso temporale (apply_lowpass=False,
+    max_interp_gap=2): preserva gli spostamenti reali nei 200 ms tra frame.
+
+--- B) I 4 MODULI "GEMELLI" (STESSA STRUTTURA, ADATTATI A 10 GIOCATORI) ---
+
+================================================================================
+2.5 data_loader.py — LETTURA MULTI-GIOCATORE PER ROSTER E FRAME
+================================================================================
+Funzionamento intuitivo:
+  Legge il file _annotations.coco.json di ciascuna scena di partita, recupera
+  tutti i giocatori presenti a roster (category_id, come Red_11 o White_10),
+  rimappa i 18 giunti sullo stesso ordine canonico CANONICAL_18_JOINTS della
+  Fase 1 e organizza i dati in una struttura gerarchica a 3 livelli:
+  frame -> giocatore -> telecamera -> matrice (18, 3).
+
+Scelte progettuali e motivazioni:
+  - Separazione per identità giocatore fin dal caricamento: consente di
+    calibrare e ottimizzare i 10 atleti in modo indipendente senza mescolare
+    corporature o etichette.
+  - Deduplicazione per visibilità e pulizia immediata dei NaN.
+
+================================================================================
+2.6 bundle_adjustment.py — RICALIBRAZIONE GLOBALE A 6 CAMERE SU 10 ATLETI
+================================================================================
+Funzionamento intuitivo:
+  Applica lo stesso ottimizzatore non lineare SciPy Trust-Region Reflective
+  (TRF) in strategia Two-Pass e gli stessi 4 obiettivi con loss di Huber della
+  Fase 1, estesi alle 6 telecamere della Fase 2 e alle osservazioni di tutti i
+  10 giocatori sulle 4 scene di partita. Salva ba_calib.json e ba_report.txt.
+
+Scelte progettuali e motivazioni:
+  - Giunti 3D di consenso raffinati con Pair Fallback e 3 iterazioni IRLS:
+    estrae i giunti visibili (v = 2) su almeno 3 camere, filtra quote fuori da
+    [-0.2, 2.6] m o residui >= 45 px e rifinisce con 3 iterazioni IRLS.
+  - Utilizzo di tutti i 20 frame (14786 osservazioni da 3401 giunti consenso),
+    salvataggio tvecs in metri e modalità --report-only.
+
+================================================================================
+2.7 run_pipeline.py — ORCHESTRAZIONE ASIMMETRICA, COLLISIONI ED EXPORT
+================================================================================
+Funzionamento intuitivo:
+  Coordina l'elaborazione delle 4 scene di partita in 5 step speculari alla
+  Fase 1:
+    Step 1: pre-triangolazione LOO+IRLS+Anti-Outlier e interpolazione brevi gap;
+    Step 2: calibrazione globale di forma (betas) e topologia per atleta;
+    Step 3: fitting SMPL sequenziale 3D+2D (con active_cameras allineate);
+    Step 4a: smoothing adattivo SO(3) (attivo automaticamente se >= 8 frame);
+    Step 4b: raffinamento anti-compenetrazione inter-persona
+             (resolve_scene_collisions, attivo di default, disattivabile con
+             --no-collision-fix);
+    Step 5: esportazione mesh singole (players_obj/) e scena completa per frame
+            (world_scene_obj/world_frame_XXXX.obj + world_materials.mtl +
+            court_and_cameras_world.obj), guardia finale pavimento Z >= 0
+            (tolleranza 0.5 mm) e salvataggio di smpl_params.pkl.
+
+Scelte progettuali e motivazioni:
+  - Gestione asimmetrica delle telecamere (6 nel BA, 5 sincronizzate in
+    esecuzione, escludendo out5).
+  - Reset completo dello stato tra un giocatore e l'altro per isolare forma e
+    topologia di ciascun atleta.
+  - Guardia finale pavimento Z >= 0 in fase di export: mette al sicuro anche
+    eventuali clip future >= 8 frame con smoothing o run con --no-collision-fix.
+
+================================================================================
+2.8 plot_skeleton_topologies.py — DIAGNOSTICA VISIVA PER ATLETA (GEMELLO)
+================================================================================
+Funzionamento intuitivo:
+  Replica i 6 grafici diagnostici PNG a 300 DPI della Fase 1 permettendo di
+  ispezionare qualunque giocatore della partita tramite il flag --player
+  (default White_27).
+
+Scelte progettuali e motivazioni:
+  - Aggiornato alla nuova definizione di Head (occhi 1, 2 su "unused", legenda
+    "2 orecchie COCO (L/R_Ear -> 45% Head)") e dotato di controllo esplicito
+    nel caso di atleti privi di frame 3D ricostruiti.
+
+--- C) I 3 MODULI SPECIFICI DELLO SCENARIO MULTI-PLAYER ---
+
+================================================================================
+2.9 collision_resolver.py — RAFFINAMENTO ANTI-COMPENETRAZIONE INTER-PERSONA
+================================================================================
+Funzionamento intuitivo:
+  È il modulo esclusivo della Fase 2 (assente nella Fase 1, dove il giocatore è
+  isolato). Dopo il fitting individuale dei 10 giocatori, verifica per ogni
+  frame se due atleti vicini (distanza bacino-bacino <= 1.50 m) presentano
+  compenetrazioni reali tra gli arti o tra un braccio e il busto avversario.
+  Solo sulle coppie effettivamente in contatto (penetrazione >= 5 mm) esegue
+  una micro-ottimizzazione congiunta (55 iterazioni Adam) agendo esclusivamente
+  su body_pose (senza spostare i giocatori sul campo) per separare in modo
+  naturale le parti compenetrate.
+
+Scelte progettuali e motivazioni:
+  - Modello a 11 capsule anatomiche scalate sulla statura H in T-pose:
+    rappresenta tronco (2 capsule interne), testa, braccia, avambracci/mani,
+    cosce e gambe in modo differenziabile e veloce (distanza segmento-segmento
+    vettorizzata). La coppia Torso-Torso è disattivata per evitare di piegare
+    innaturalmente le schiene sui contatti spalla-spalla.
+  - Trust-region stretto sulla norma L2 per giunto e ancoraggio 3D: limita lo
+    spostamento angolare massimo per giunto (braccia ~14.3°, clavicole ~6.3°,
+    gambe ~2.9°, colonna/collo/testa ~1.7°) e penalizza solo il peggioramento
+    rispetto allo scheletro 3D triangolato, garantendo zero deriva sui giunti
+    non coinvolti nel contatto.
+  - Riuso dei limiti articolari da optimizer.py (compute_anatomical_limits_loss)
+    e controllo pavimento Z >= 0: nessun codice duplicato e garanzia che la
+    separazione degli arti non spinga i piedi sotto il parquet.
+  - Zero falsi positivi verificati: sulle 4 scene lascia intatte hpe_01, hpe_02
+    e hpe_07 (0 contatti falsi), intervenendo solo sui 6 contatti reali di
+    hpe_09 (Frame 5: penetrazione ridotta da 7.9 cm a 0.3 cm; Frame 4: da
+    9.8 cm a 1.3 cm) con un costo medio di appena +0.75 mm sul W-MPJPE di scena.
+
+================================================================================
+2.10 validate.py — VALIDAZIONE GLOBALE E PER SINGOLO GIOCATORE
+================================================================================
+Funzionamento intuitivo:
+  Carica smpl_params.pkl, rigenera le mesh e i 18 giunti virtuali SMPL per
+  tutti i 10 giocatori su ogni frame (ripristinando lo stato topologico
+  calibrato di ciascun atleta), calcola le metriche 3D (W-MPJPE, RA-MPJPE
+  centrato sul baricentro dei giunti validi, PA-MPJPE, MSE 3D) e 2D sulle 5
+  camere sincronizzate, salva metrics_report.txt e richiama visualization.py.
+
+Scelte progettuali e motivazioni:
+  - Doppia granularità del report (globale di scena + dettaglio per ciascuno
+    dei 10 giocatori) per diagnosticare subito occlusioni o outlier specifici.
+
+================================================================================
+2.11 visualization.py — RENDERING 3D MULTI-ATLETA E CAMPO INTERO (28 X 15 M)
+================================================================================
+Funzionamento intuitivo:
+  Genera il video multi-vista a griglia sulle 5 telecamere sincronizzate
+  (smpl_projection_5cams.mp4), il video singolo in alta risoluzione (out1), il
+  video 3D tattico (smpl_3d_world_court.mp4) e il modello 3D del campo intero
+  con le 6 telecamere calibrate (court_and_cameras_world.obj).
+
+Scelte progettuali e motivazioni:
+  - Campo regolamentare intero (28 x 15 m, entrambi i canestri) e rendering 3D
+    OpenCV/NumPy con Back-Face Culling, ombreggiatura Lambertiana e ordinamento
+    globale per profondità (Painter's Algorithm) di tutte le 10 mesh insieme,
+    funzionante via SSH senza OpenGL.
+
+
+3. PERCHÉ DELLE SCELTE PROGETTUALI CRITICHE (ABLAZIONI E PROVE)
+--------------------------------------------------------------------------------
+3.1 Il recupero di out3 e out4 nel Bundle Adjustment
+    Nel report BA della Fase 2, l'errore medio sui giocatori crolla del 53.9%
+    (da 28.16 px a 12.97 px su 14786 osservazioni): out3 e out4 avevano
+    calibrazioni statiche incoerenti in quota (49.75 px e 64.38 px sui
+    giocatori) e il BA ha abbattuto il loro errore del 71.3% (14.29 px) e del
+    74.3% (16.57 px), mentre la loss di Huber (8 px) ha protetto i 20 corner
+    del campo di out1 (3.58 px) nonostante i frame corrotti di hpe_02.coco.
+
+3.2 Dimostrazione del ritardo di +48.3 ms su out5 (test Leave-One-Camera-Out)
+    Cam  | Fermi(<15) | Veloci(>40) | tau_med (ms) | corr(r,v) | dt=-1 / 0 / +1
+    ----------------------------------------------------------------------------
+    out1 |   5.7 px   |    6.8 px   |    -6.4 ms   |  -0.159   | 27.9 /  6.7 / 26.8
+    out2 |   8.2 px   |    8.7 px   |   -13.7 ms   |  -0.447   | 32.4 /  7.9 / 28.6
+    out3 |  13.8 px   |   15.8 px   |   -20.4 ms   |  -0.399   | 66.4 / 16.2 / 55.7
+    out4 |  14.0 px   |   16.5 px   |    +4.1 ms   |  +0.065   | 79.0 / 17.4 / 77.4
+    out5 |  10.5 px   |   24.1 px   |   +48.3 ms   |  +0.763   | 44.0 / 18.5 / 65.7
+    out7 |   8.7 px   |   13.1 px   |    +2.7 ms   |  -0.032   | 53.3 / 11.3 / 49.9
+
+    Solo su out5 l'errore più che raddoppia sui giunti in corsa (10.5 -> 24.1 px)
+    con correlazione +0.763 lungo la direzione di corsa (+48.3 ms = 19-24 cm di
+    errore su uno sprint a 4-5 m/s).
+
+3.3 Strategia asimmetrica: 6 camere nel BA, 5 camere nella pipeline
+    Nel BA out5 va TENUTA perché i suoi 20 corner statici a 5.24 px ancorano
+    rigidità e geometria di out3 e out4; in triangolazione e fitting out5 va
+    ESCLUSA perché il ritardo di +48.3 ms trascina fuori posizione i giocatori
+    in movimento.
+
+3.4 Altre ablazioni validate sperimentalmente
+    - Scala IRLS di Cauchy: sigma = 16.0 px batte sigma = 10.0 px con MSAC.
+    - Soglie pruning pelvico: (0.32, 0.32, 0.48 m) battono (0.40, 0.40, 0.58 m).
+    - Costo dei vincoli fisici (forma generalizzata betas[0:10] + pavimento
+      esatto Z >= 0 + anti-collisione): appena +1.19 mm di W-MPJPE medio sulle
+      3 scene pulite rispetto alla baseline non vincolata, a fronte di mesh
+      fisicamente coerenti (0/200 piedi sotto terra, 0 compenetrazioni).
+
+
+4. RISULTATI FINALI CONSOLIDATI DELLA FASE 2 (STATO CONGELATO)
+--------------------------------------------------------------------------------
+4.1 Report definitivo sulle 4 scene (5 camere sincronizzate, 200 player-frame):
+    Scena       | W-MPJPE (mm)     | RA-MPJPE | PA-MPJPE | MSE (mm^2) | 2D MPJPE  | Contatti risolti
+    -------------------------------------------------------------------------------------------------
+    hpe_01.coco | 40.38 (+/-15.81) | 40.46 mm | 38.63 mm |  1193.6    | 13.95 px  | 0
+    hpe_02.coco | 49.77 (+/-12.68) | 49.72 mm | 47.45 mm |  1463.7    | 24.32 px* | 0
+    hpe_07.coco | 47.98 (+/-17.88) | 47.33 mm | 46.58 mm |  1376.1    | 15.33 px  | 0 (GT rumoroso)
+    hpe_09.coco | 36.65 (+/- 6.52) | 35.59 mm | 34.88 mm |   635.3    | 10.03 px  | 6 (4/5 frame)
+    -------------------------------------------------------------------------------------------------
+    MEDIA 4 SC. | 43.70 mm         | 43.27 mm | 41.89 mm |  1167.2    | 15.91 px  | 6
+    MEDIA 3 PUL.| 42.27 mm         | 41.92 mm | 40.32 mm |  1097.5    | 16.10 px  | 6
+
+    *Nota su hpe_02.coco: il 2D MPJPE è influenzato dalle etichette GT errate
+    su out1 (RMSE 189.23 px per White_10 e White_13), isolate con successo in
+    3D dal filtro anti-outlier (che ha recuperato la scena dal collasso a
+    117.02 mm).
+
+4.2 Verifica fisica automatica sui 200 frame-giocatore esportati:
+    - Appoggio sul parquet (Z >= 0): 0/200 frame sotto il pavimento (+0.00 cm
+      su hpe_01, hpe_02, hpe_07; -0.01 cm = 0.1 mm entro tolleranza numerica su
+      hpe_09).
+    - Penetrazione residua capsule: 0.0 cm su hpe_01, hpe_02 e hpe_07; max
+      1.3 cm su hpe_09 (Frame 4; Frame 5 ridotto da 7.9 cm a 0.3 cm).
+
+4.3 Tabella comparativa finale: Fase 1 vs Fase 2 (stato congelato)
+    Aspetto                  | Fase 1 (Single-Player)        | Fase 2 (Multi-Player 5 vs 5)
+    --------------------------------------------------------------------------------------------
+    Moduli core condivisi    | 4/10 (100% identici via diff) | 4/11 (100% identici via diff)
+    Moduli extra             | Nessuno                       | collision_resolver.py (11 capsule)
+    Telecamere               | 4 Full HD - 12 FPS            | 6 BA / 5 sync 4K - 5 FPS
+    Scene / Istanze          | 7 scene (336 frame)           | 4 scene (200 player-frame)
+    Loss temporale fitting   | Huber + 2.5x distali (0.45)   | L2 leggera (0.06)
+    Smoothing SO(3) 5-frame  | Attivo (min_frames = 5)       | Pronto (min_frames = 8)
+    Garanzia pavimento Z>=0  | 100% (fit + clamp export)     | 100% (fit + coll. + clamp export)
+    W-MPJPE / PA-MPJPE medi  | 28.40 mm / 25.82 mm           | 43.70 mm / 41.89 mm (3 pul.: 42.27)
+    Validazione esterna QTM  | PA-MPJPE 29.79 mm (mocap_1)   | Non presente (partita reale)
+    2D MPJPE medio           | 7.96 px (Full HD)             | 15.91 px (4K, ~7.9 px eq. Full HD)
+
+4.4 Comandi operativi (da ~/tirocinio_scaleup/src, ambiente venv_scaleup):
+    - Ricalibrazione BA (6 cam) : python bundle_adjustment.py
+    - Pipeline completa (5 cam) : python run_pipeline.py && python validate.py
+    - Senza anti-collisione     : python run_pipeline.py --no-collision-fix
+    - Grafici topologie PNG     : python plot_skeleton_topologies.py --scene hpe_09.coco --player White_27 --frame 0001
+================================================================================
+
